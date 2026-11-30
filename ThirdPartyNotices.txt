@@ -1,0 +1,24 @@
+LibVLCSharp and LibVLCSharp.WPF 3.10.2
+Authors: VideoLAN and contributors
+License: GNU Lesser General Public License, version 2.1 or later.
+The original assemblies are distributed as separate, replaceable DLLs.
+This folder includes the license and the upstream source for both assemblies.
+Upstream: https://code.videolan.org/videolan/LibVLCSharp
+Corresponding source: commit 3082c09ca955131c705fc4767fde03e9c4a14999
+
+System.Buffers 4.6.0, System.Memory 4.6.0, System.Numerics.Vectors 4.6.0
+and System.Runtime.CompilerServices.Unsafe 6.1.0
+Copyright (c) Microsoft Corporation.
+License: MIT; see Microsoft-MIT.txt.
+Upstream: https://github.com/dotnet/maintenance-packages
+
+The TwinPlay archive contains managed dependencies. Obtain the VLC 3 x64
+native runtime separately from VideoLAN, whose distribution provides its
+own licensing and corresponding source.
+https://www.videolan.org/vlc/
+
+Microsoft Edge WebView2 SDK 1.0.4258.31
+Copyright (c) Microsoft Corporation.
+See WebView2-LICENSE.txt and WebView2-NOTICE.txt for the SDK terms.
+The Evergreen Runtime is installed separately by Microsoft.
+https://developer.microsoft.com/microsoft-edge/webview2/

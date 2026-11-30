@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace TwinPlay
+{
+    internal enum EpisodeKind : byte { Missing, Local, Bilibili, Bangumi }
+
+    internal struct EpisodeReference
+    {
+        public readonly EpisodeKind Kind;
+        public readonly string Bvid;
+        public readonly int Part;
+        public readonly long EpisodeId;
+
+        private EpisodeReference(EpisodeKind kind, string bvid, int part, long episodeId)
+        {
+            Kind = kind;
+            Bvid = bvid;
+            Part = part;
+            EpisodeId = episodeId;
+        }
+
+        public bool IsShareable { get { return Kind == EpisodeKind.Bilibili || Kind == EpisodeKind.Bangumi; } }
+
+        public string Label
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case EpisodeKind.Local: return "本地";
+                    case EpisodeKind.Bilibili: return "B 站投稿 · P" + Part + " · " + Bvid;
+                    case EpisodeKind.Bangumi: return "正版番剧 · 第 " + Part + " 集 · ep" + EpisodeId;
+                    default: return "缺片";
+                }
+            }
+        }
+
+        public static EpisodeReference FromSource(EpisodeSource source)
+        {
+            if (source == null || !source.IsAvailable)
+                return default(EpisodeReference);
+            if (!source.IsWeb)
+                return new EpisodeReference(EpisodeKind.Local, null, 0, 0);
+            if (source.IsBangumi)
+                return new EpisodeReference(EpisodeKind.Bangumi, null, source.Part, source.EpisodeId);
+            return new EpisodeReference(EpisodeKind.Bilibili, source.Bvid, source.Part, 0);
+        }
+
+        public EpisodeSource ToLocalSource()
+        {
+            if (Kind == EpisodeKind.Bilibili)
+                return new EpisodeSource(Bvid, Part, 0, null);
+            if (Kind == EpisodeKind.Bangumi)
+                return new EpisodeSource(EpisodeId, 0, part: Part);
+            return null;
+        }
+
+        public void Write(BinaryWriter output)
+        {
+            output.Write((byte)Kind);
+            if (IsShareable)
+                output.Write((ushort)Part);
+            if (Kind == EpisodeKind.Bilibili)
+                output.Write(Bvid);
+            else if (Kind == EpisodeKind.Bangumi)
+                output.Write(EpisodeId);
+        }
+
+        public static EpisodeReference Read(BinaryReader input)
+        {
+            var kind = (EpisodeKind)input.ReadByte();
+            if (kind == EpisodeKind.Missing || kind == EpisodeKind.Local)
+                return new EpisodeReference(kind, null, 0, 0);
+            if (kind != EpisodeKind.Bilibili && kind != EpisodeKind.Bangumi)
+                throw new InvalidDataException("Invalid episode source kind.");
+            int part = input.ReadUInt16();
+            if (part < 1 || part > EpisodePlaylist.MaxSlots)
+                throw new InvalidDataException("Invalid episode number.");
+            if (kind == EpisodeKind.Bilibili)
+            {
+                var bvid = input.ReadString();
+                if (!EpisodeSource.IsBvid(bvid))
+                    throw new InvalidDataException("Invalid Bilibili video ID.");
+                return new EpisodeReference(kind, bvid, part, 0);
+            }
+            long episodeId = input.ReadInt64();
+            if (episodeId <= 0)
+                throw new InvalidDataException("Invalid Bangumi episode ID.");
+            return new EpisodeReference(kind, null, part, episodeId);
+        }
+    }
+
+    // The room receives immutable slot metadata. Paths, CIDs, offsets and account data are local.
+    internal sealed class EpisodePlaylist
+    {
+        public const int MaxSlots = 4096;
+        private readonly EpisodeReference[] slots;
+        public int Length { get { return slots.Length; } }
+        public readonly bool CanShare;
+
+        private EpisodePlaylist(EpisodeReference[] slots)
+        {
+            this.slots = slots;
+            CanShare = slots.Any(slot => slot.IsShareable);
+        }
+
+        public static EpisodePlaylist FromSources(IEnumerable<EpisodeSource> sources)
+        {
+            return new EpisodePlaylist(sources.Select(EpisodeReference.FromSource).ToArray());
+        }
+
+        public EpisodeReference At(int slot)
+        {
+            return slot > 0 && slot <= slots.Length ? slots[slot - 1] : default(EpisodeReference);
+        }
+
+        public bool HasVideo(int slot) { return At(slot).Kind != EpisodeKind.Missing; }
+
+        public EpisodeSource[] CopySources()
+        {
+            return slots.Select(slot => slot.ToLocalSource()).ToArray();
+        }
+
+        public void Write(BinaryWriter output, bool copying = false)
+        {
+            output.Write((ushort)slots.Length);
+            foreach (var slot in slots)
+            {
+                var reference = copying && !slot.IsShareable ? default(EpisodeReference) : slot;
+                reference.Write(output);
+            }
+        }
+
+        public static EpisodePlaylist Read(BinaryReader input, bool copying = false)
+        {
+            int count = input.ReadUInt16();
+            if (count > MaxSlots)
+                throw new InvalidDataException("Too many episode slots.");
+            var slots = new EpisodeReference[count];
+            for (int i = 0; i < count; i++)
+            {
+                slots[i] = EpisodeReference.Read(input);
+                if (copying && slots[i].Kind == EpisodeKind.Local)
+                    throw new InvalidDataException("A copied playlist cannot include local sources.");
+            }
+            var result = new EpisodePlaylist(slots);
+            if (copying && !result.CanShare)
+                throw new InvalidDataException("A copied playlist must include a public source.");
+            return result;
+        }
+    }
+}

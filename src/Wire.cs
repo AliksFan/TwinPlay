@@ -1,0 +1,327 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace TwinPlay
+{
+    internal enum Message : byte
+    {
+        Hello = 1, Roster, Leave, Ended, Full, Ping, Pong, Incompatible,
+        PlaybackRequest, PlaybackState, ClockRequest, ClockReply, MemberLatencies,
+        EpisodePlaylist, VideoEnded, ComparisonHeader, ComparisonChunk,
+        AlignmentSource, AlignmentRequest, AlignmentCancel, AlignmentStatus,
+        PlaylistReady, PlaylistRequest, PlaylistReply
+    }
+
+    internal static class Wire
+    {
+        private const int Version = 8;
+        private const int MaxPayload = 4096;
+        // A BV entry occupies 16 bytes, including the length-prefixed 12-character ID.
+        private const int MaxPlaylistPayload = 16 * EpisodePlaylist.MaxSlots + 36;
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+        public static byte[] Encode(Message message, Action<BinaryWriter> content = null)
+        {
+            using (var buffer = new MemoryStream())
+            using (var output = new BinaryWriter(buffer, Utf8))
+            {
+                output.Write(0);
+                output.Write((byte)message);
+                if (content != null)
+                    content(output);
+                int length = checked((int)buffer.Length - sizeof(int));
+                if (length > PayloadLimit(message))
+                    throw new InvalidDataException("Packet exceeds its size limit.");
+                buffer.Position = 0;
+                output.Write(length);
+                return buffer.ToArray();
+            }
+        }
+
+        public static BinaryReader Read(Stream stream)
+        {
+            using (var input = new BinaryReader(stream, Utf8, true))
+            {
+                int length = input.ReadInt32();
+                if (length < 1 || length > MaxPlaylistPayload)
+                    throw new InvalidDataException("Invalid packet length.");
+                byte message = input.ReadByte();
+                if (length > PayloadLimit((Message)message))
+                    throw new InvalidDataException("Invalid packet length for this message.");
+                var bytes = new byte[length];
+                bytes[0] = message;
+                for (int offset = 1; offset < length;)
+                {
+                    int read = input.Read(bytes, offset, length - offset);
+                    if (read == 0)
+                        throw new EndOfStreamException();
+                    offset += read;
+                }
+                return new BinaryReader(new MemoryStream(bytes, false), Utf8);
+            }
+        }
+
+        private static int PayloadLimit(Message message)
+        {
+            return message == Message.EpisodePlaylist || message == Message.PlaylistReply ? MaxPlaylistPayload : MaxPayload;
+        }
+
+        public static void RequireEnd(BinaryReader input)
+        {
+            if (input.BaseStream.Position != input.BaseStream.Length)
+                throw new InvalidDataException("Unexpected packet data.");
+        }
+
+        public static byte[] Hello(Guid id, string name)
+        {
+            return Encode(Message.Hello, output =>
+            {
+                output.Write(Version);
+                output.Write(id.ToByteArray());
+                output.Write(name);
+            });
+        }
+
+        public static bool IsCompatible(BinaryReader input)
+        {
+            return input.ReadInt32() == Version;
+        }
+
+        public static Guid ReadId(BinaryReader input)
+        {
+            return new Guid(input.ReadBytes(16));
+        }
+
+        public static byte[] Roster(Member[] members)
+        {
+            return Encode(Message.Roster, output =>
+            {
+                output.Write((byte)members.Length);
+                foreach (var member in members)
+                {
+                    output.Write(member.Id.ToByteArray());
+                    output.Write(member.Name);
+                    output.Write(member.IsHost);
+                    output.Write(member.CanControlPlayback);
+                    output.Write(member.CanSharePlaylist);
+                    member.CurrentSource.Write(output);
+                }
+            });
+        }
+
+        public static Member[] ReadRoster(BinaryReader input, Guid self)
+        {
+            int count = input.ReadByte();
+            if (count < 2 || count > Room.Capacity)
+                throw new InvalidDataException("Invalid member count.");
+
+            var members = new Member[count];
+            var ids = new HashSet<Guid>();
+            for (int i = 0; i < count; i++)
+            {
+                var id = ReadId(input);
+                var name = Member.ValidateName(input.ReadString());
+                bool isHost = input.ReadBoolean();
+                bool canControl = input.ReadBoolean();
+                if (id == Guid.Empty || !ids.Add(id) || isHost != (i == 0) || (isHost && (id == self || !canControl)))
+                    throw new InvalidDataException("Invalid roster identity.");
+                bool canShare = input.ReadBoolean();
+                var current = EpisodeReference.Read(input);
+                if (current.IsShareable && !canShare)
+                    throw new InvalidDataException("Invalid current source.");
+                members[i] = new Member(id, name, isHost, canControl, current, canShare);
+            }
+            if (!ids.Contains(self))
+                throw new InvalidDataException("Guest missing from roster.");
+            RequireEnd(input);
+            return members;
+        }
+
+        public static byte[] PlaybackRequest(PlaybackAction action, double value, long episodeRun)
+        {
+            return Encode(Message.PlaybackRequest, output =>
+            {
+                output.Write((byte)action);
+                output.Write(episodeRun);
+                switch (action)
+                {
+                    case PlaybackAction.Seek:
+                    case PlaybackAction.SetRate:
+                    case PlaybackAction.SetSkipIntroSeconds:
+                    case PlaybackAction.SeekRelative:
+                        output.Write(value);
+                        break;
+                    case PlaybackAction.SwitchEpisode:
+                        output.Write((ushort)value);
+                        break;
+                    case PlaybackAction.SetAutoAdvance:
+                        output.Write(value == 1);
+                        break;
+                }
+            });
+        }
+
+        public static PlaybackAction ReadPlaybackRequest(BinaryReader input, out double value, out long episodeRun)
+        {
+            var action = (PlaybackAction)input.ReadByte();
+            episodeRun = ReadSequence(input);
+            value = 0;
+            switch (action)
+            {
+                case PlaybackAction.Play:
+                case PlaybackAction.Pause:
+                case PlaybackAction.SkipIntro:
+                    break;
+                case PlaybackAction.Seek:
+                    value = input.ReadDouble();
+                    if (!PlaybackState.IsValidPosition(value))
+                        throw new InvalidDataException("Invalid seek position.");
+                    break;
+                case PlaybackAction.SwitchEpisode:
+                    value = ReadSlot(input);
+                    break;
+                case PlaybackAction.SetRate:
+                    value = input.ReadDouble();
+                    if (!PlaybackState.IsValidRate(value))
+                        throw new InvalidDataException("Invalid playback rate.");
+                    break;
+                case PlaybackAction.SetSkipIntroSeconds:
+                    value = input.ReadDouble();
+                    if (!PlaybackState.IsValidSkipIntroSeconds(value))
+                        throw new InvalidDataException("Invalid skip intro duration.");
+                    break;
+                case PlaybackAction.SeekRelative:
+                    value = input.ReadDouble();
+                    if (value != -5 && value != 5)
+                        throw new InvalidDataException("Invalid relative seek.");
+                    break;
+                case PlaybackAction.SetAutoAdvance:
+                    value = input.ReadBoolean() ? 1 : 0;
+                    break;
+                default:
+                    throw new InvalidDataException("Invalid playback action.");
+            }
+            RequireEnd(input);
+            return action;
+        }
+
+        public static byte[] Playlist(EpisodePlaylist episodes)
+        {
+            return Encode(Message.EpisodePlaylist, output => episodes.Write(output));
+        }
+
+        public static byte[] PlaylistRequest(Guid request, Guid donor)
+        {
+            return Encode(Message.PlaylistRequest, output =>
+            {
+                output.Write(request.ToByteArray());
+                output.Write(donor.ToByteArray());
+            });
+        }
+
+        public static byte[] PlaylistReply(Guid request, EpisodePlaylist playlist)
+        {
+            return Encode(Message.PlaylistReply, output =>
+            {
+                output.Write(request.ToByteArray());
+                output.Write(playlist != null);
+                if (playlist != null)
+                    playlist.Write(output, copying: true);
+            });
+        }
+
+        public static byte[] VideoEnded(long timeline)
+        {
+            return Encode(Message.VideoEnded, output => output.Write(timeline));
+        }
+
+        public static long ReadSequence(BinaryReader input)
+        {
+            var value = input.ReadInt64();
+            if (value < 0)
+                throw new InvalidDataException("Invalid playback sequence.");
+            return value;
+        }
+
+        private static int ReadSlot(BinaryReader input)
+        {
+            int value = input.ReadUInt16();
+            if (value < 1 || value > EpisodePlaylist.MaxSlots)
+                throw new InvalidDataException("Invalid episode slot.");
+            return value;
+        }
+
+        public static byte[] Playback(PlaybackState state)
+        {
+            return Encode(Message.PlaybackState, output =>
+            {
+                output.Write(state.Revision);
+                output.Write(state.Playing);
+                output.Write(state.Position);
+                output.Write(state.Anchor);
+                output.Write((ushort)state.Slot);
+                output.Write(state.EpisodeRun);
+                output.Write(state.Timeline);
+                output.Write(state.AutoAdvance);
+                output.Write((ushort)state.LastSlot);
+                output.Write(state.Rate);
+                output.Write(state.SkipIntroSeconds);
+            });
+        }
+
+        public static PlaybackState ReadPlayback(BinaryReader input)
+        {
+            var state = new PlaybackState(ReadSequence(input), input.ReadBoolean(), input.ReadDouble(), ReadClock(input),
+                ReadSlot(input), ReadSequence(input), ReadSequence(input), input.ReadBoolean(), ReadSlot(input),
+                input.ReadDouble(), input.ReadInt32());
+            if (!PlaybackState.IsValidPosition(state.Position) || state.Slot > state.LastSlot ||
+                !PlaybackState.IsValidRate(state.Rate) || !PlaybackState.IsValidSkipIntroSeconds(state.SkipIntroSeconds) ||
+                state.EpisodeRun > state.Timeline || state.Timeline > state.Revision)
+                throw new InvalidDataException("Invalid playback state.");
+            RequireEnd(input);
+            return state;
+        }
+
+        public static byte[] Latencies(MemberLatency[] latencies)
+        {
+            return Encode(Message.MemberLatencies, output =>
+            {
+                output.Write((byte)latencies.Length);
+                foreach (var latency in latencies)
+                {
+                    output.Write(latency.Id.ToByteArray());
+                    output.Write(latency.Milliseconds);
+                }
+            });
+        }
+
+        public static MemberLatency[] ReadLatencies(BinaryReader input)
+        {
+            int count = input.ReadByte();
+            if (count >= Room.Capacity)
+                throw new InvalidDataException("Invalid latency count.");
+            var latencies = new MemberLatency[count];
+            var ids = new HashSet<Guid>();
+            for (int i = 0; i < count; i++)
+            {
+                var id = ReadId(input);
+                var milliseconds = input.ReadInt32();
+                if (id == Guid.Empty || !ids.Add(id) || milliseconds < MemberLatency.Waiting || milliseconds > Network.ReadTimeout)
+                    throw new InvalidDataException("Invalid member latency.");
+                latencies[i] = new MemberLatency(id, milliseconds);
+            }
+            RequireEnd(input);
+            return latencies;
+        }
+
+        public static double ReadClock(BinaryReader input)
+        {
+            var timestamp = input.ReadDouble();
+            if (double.IsNaN(timestamp) || double.IsInfinity(timestamp))
+                throw new InvalidDataException("Invalid clock sample.");
+            return timestamp;
+        }
+    }
+}

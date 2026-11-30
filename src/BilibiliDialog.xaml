@@ -1,0 +1,46 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="打开 B 站视频" WindowStartupLocation="CenterOwner" Width="820" Height="600"
+        MinWidth="690" MinHeight="480" ShowInTaskbar="False"
+        Background="#15181C" Foreground="#F1F4F7" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="15">
+  <Grid Margin="16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+    <DockPanel Margin="0,0,0,8">
+      <Button x:Name="PickerBilibiliLogin" DockPanel.Dock="Right" Content="登录 B 站"
+              AutomationProperties.AutomationId="PickerBilibiliLogin" />
+      <Label Target="{Binding ElementName=VideoUrl}" Foreground="#F1F4F7" Padding="0"
+             VerticalAlignment="Center" Content="B 站投稿或番剧链接" />
+    </DockPanel>
+    <DockPanel Grid.Row="1" Margin="0,0,0,10" LastChildFill="True">
+      <Button x:Name="LoadBilibili" DockPanel.Dock="Right" Content="打开链接" Margin="8,0,0,0"
+              AutomationProperties.AutomationId="LoadBilibili" IsDefault="True" />
+      <TextBox x:Name="VideoUrl" AutomationProperties.AutomationId="VideoUrl" AutomationProperties.Name="B 站投稿或番剧链接"
+               MaxLength="2048" VerticalContentAlignment="Center" />
+    </DockPanel>
+    <Border Grid.Row="2" BorderBrush="#363E46" BorderThickness="1" Background="#08090A" ClipToBounds="True">
+      <Grid x:Name="PreviewSurface" />
+    </Border>
+    <DockPanel Grid.Row="3" Margin="0,10,0,4">
+      <Button x:Name="PreviewSettings" DockPanel.Dock="Right" Content="B 站清晰度" Margin="8,0,0,0"
+              AutomationProperties.AutomationId="PreviewSettings" IsEnabled="False" />
+      <ComboBox x:Name="BiliParts" AutomationProperties.AutomationId="BiliParts" AutomationProperties.Name="视频分集"
+                IsEnabled="False" VerticalContentAlignment="Center" MaxDropDownHeight="280" />
+    </DockPanel>
+    <DockPanel Grid.Row="4" Margin="0,6,0,0">
+      <Button x:Name="UseBiliPart" DockPanel.Dock="Right" Margin="6,0,0,0" IsEnabled="False"
+              AutomationProperties.AutomationId="UseBiliPart" />
+      <Button x:Name="AddBiliAll" DockPanel.Dock="Right" Content="加入全部 P" Margin="6,0,0,0"
+              AutomationProperties.AutomationId="AddBiliAll" IsEnabled="False" />
+      <Button x:Name="AddBiliCurrent" DockPanel.Dock="Right" Content="加入当前 P" Margin="6,0,0,0"
+              AutomationProperties.AutomationId="AddBiliCurrent" IsEnabled="False" />
+      <TextBlock x:Name="BiliFeedback" AutomationProperties.AutomationId="BiliFeedback" VerticalAlignment="Center"
+                 TextWrapping="Wrap" Foreground="#AFBAC4" />
+    </DockPanel>
+  </Grid>
+</Window>
