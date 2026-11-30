@@ -32,3 +32,7 @@ pwsh -NoProfile -File .\tests\preview24\Test-PlaylistProtocol.ps1 -TwinPlayExe .
 ```
 
 桌面验收脚本和环境要求见 [tests/preview24/README.md](tests/preview24/README.md)。
+
+## 许可证
+
+TwinPlay 源码采用 [MIT 许可证](LICENSE)。第三方依赖各自适用其许可，详见 [ThirdPartyNotices.txt](ThirdPartyNotices.txt)。
