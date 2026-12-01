@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +19,8 @@ namespace TwinPlay
         private readonly object decoderGate = new object();
         private readonly CancellationTokenSource closed = new CancellationTokenSource();
         private LibVLC engine;
+        private TimestampedFilePreview timestamped;
+        private bool timestampedUnavailable;
         private uint videoWidth;
         private uint videoHeight;
         private double duration;
@@ -64,6 +65,27 @@ namespace TwinPlay
 
         private AlignmentSample Decode(double position, TimeSpan timeout, CancellationToken token)
         {
+            if (!timestampedUnavailable)
+            {
+                try
+                {
+                    timestamped = timestamped ?? new TimestampedFilePreview(path);
+                    return timestamped.Read(position, timeout, token);
+                }
+                catch (Exception error)
+                {
+                    if (!(error is COMException || error is NotSupportedException || error is DllNotFoundException ||
+                        error is EntryPointNotFoundException))
+                        throw;
+                    timestampedUnavailable = true;
+                    if (timestamped != null)
+                    {
+                        timestamped.Dispose();
+                        timestamped = null;
+                    }
+                    RoomLog.Write("GUEST_ALIGNMENT_VLC_CLOCK " + error.GetType().Name + " " + error.HResult.ToString("X8"));
+                }
+            }
             if (engine == null)
             {
                 try { engine = VlcRuntime.Open(); }
@@ -145,14 +167,15 @@ namespace TwinPlay
                 };
 
                 var clock = Stopwatch.StartNew();
+                double observedPosition = 0;
                 if (!player.Play(media))
                 {
                     if (useAvformat)
                         return null;
                     throw new InvalidOperationException("VLC 无法打开当前集用于预览。");
                 }
-                // The alternate MP4 demux can expose the target picture before its separately updated clock.
-                double clockLead = useAvformat ? 0.25 : 0.15;
+                // Without a per-picture timestamp only accept a frame when the VLC clock is close enough.
+                const double clockTolerance = 0.10;
                 try
                 {
                     for (var remaining = timeout - clock.Elapsed; ; remaining = timeout - clock.Elapsed)
@@ -174,13 +197,14 @@ namespace TwinPlay
                             if (Duration > 0 && position >= Duration)
                                 return null;
                             double difference = time / 1000.0 - position;
-                            if (captured != null && difference >= -0.15 && difference <= clockLead)
+                            if (captured != null && Math.Abs(difference) <= clockTolerance)
                             {
                                 if (!seekable)
                                     throw new InvalidOperationException("当前视频不支持定位到指定时间。");
+                                observedPosition = time / 1000.0;
                                 break;
                             }
-                            if (ended || difference > clockLead)
+                            if (ended || difference > clockTolerance)
                                 return null;
                             captured = null;
                             ready.Reset();
@@ -191,7 +215,7 @@ namespace TwinPlay
 
                 token.ThrowIfCancellationRequested();
                 var jpeg = captured.Encode();
-                return jpeg == null ? null : new AlignmentSample(position, jpeg);
+                return jpeg == null ? null : new AlignmentSample(observedPosition, jpeg);
             }
         }
 
@@ -240,6 +264,9 @@ namespace TwinPlay
             {
                 lock (decoderGate)
                 {
+                    if (timestamped != null)
+                        timestamped.Dispose();
+                    timestamped = null;
                     if (engine != null)
                         engine.Dispose();
                     engine = null;
@@ -328,23 +355,7 @@ namespace TwinPlay
             public byte[] Encode()
             {
                 var bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, stride);
-                for (var scale = 1.0; scale >= 0.25; scale *= 0.75)
-                {
-                    BitmapSource image = scale == 1.0 ? bitmap :
-                        new TransformedBitmap(bitmap, new ScaleTransform(scale, scale));
-                    foreach (int quality in new[] { 72, 52, 32 })
-                    {
-                        var encoder = new JpegBitmapEncoder { QualityLevel = quality };
-                        encoder.Frames.Add(BitmapFrame.Create(image));
-                        using (var output = new MemoryStream())
-                        {
-                            encoder.Save(output);
-                            if (output.Length <= ComparisonFrame.MaxBytes)
-                                return output.ToArray();
-                        }
-                    }
-                }
-                return null;
+                return AlignmentSample.Encode(bitmap);
             }
         }
     }

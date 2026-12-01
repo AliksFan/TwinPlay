@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
@@ -12,6 +12,7 @@ using System.Windows.Automation;
 using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Documents;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -20,9 +21,9 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("TwinPlay")]
 [assembly: AssemblyProduct("TwinPlay")]
 [assembly: AssemblyDescription("TwinPlay 本地和 B 站分集同步试用版")]
-[assembly: AssemblyVersion("0.1.0.25")]
-[assembly: AssemblyFileVersion("0.1.0.25")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.25")]
+[assembly: AssemblyVersion("0.1.0.29")]
+[assembly: AssemblyFileVersion("0.1.0.29")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.29")]
 
 namespace TwinPlay
 {
@@ -74,12 +75,12 @@ namespace TwinPlay
         private HostSession host;
         private GuestSession guest;
         private Room solo;
-        private Member[] pendingRoster;
         private Guid pendingPlaylistRequest;
         private Task cleanup;
         private IPAddress roomAddress;
         private bool closing;
         private bool closeReady;
+        private bool confirmingRoomExit;
         private PlaybackState playback;
 
         public WindowController(Window window)
@@ -97,7 +98,7 @@ namespace TwinPlay
             alignment = new FrameAlignment(window, player,
                 request => { if (guest != null) guest.RequestAlignment(request); },
                 request => { if (guest != null) guest.CancelAlignment(request); }, ShowFeedback);
-            alignmentCapture = new AlignmentCapture(window, player);
+            alignmentCapture = new AlignmentCapture(player);
             player.AlignmentChanged += delegate
             {
                 if (host != null && player.AlignmentIdentity != null)
@@ -115,9 +116,13 @@ namespace TwinPlay
             nickname.KeyDown += SubmitOnEnter;
             address.KeyDown += SubmitOnEnter;
             submit.Click += delegate { OpenOrJoin(); };
-            exit.Click += async delegate { await ExitCurrentRoom(); };
-            BilibiliAccount.Initialize(window, Get<Button>("RoomLogin"),
-                manage => player.LoginBilibili(manageAccount: manage), player.CaptureBilibiliAccountRefresh);
+            exit.Click += async delegate
+            {
+                if ((host != null || guest != null) && ConfirmRoomExit(closePlayer: false))
+                    await ExitCurrentRoom();
+            };
+            BilibiliAccount.Initialize(window, Get<Button>("RoomLogin"), Get<TextBlock>("RoomLoginValue"),
+                manage => player.LoginBilibili(manageAccount: manage), player.CaptureBilibiliAccountRefresh, player.ShowBilibiliIdentity);
             Get<Button>("CopyAddress").Click += delegate { CopyAddress(); };
             Get<ItemsControl>("Members").AddHandler(Button.ClickEvent, new RoutedEventHandler(OnMemberAction));
             window.Closing += OnWindowClosing;
@@ -126,11 +131,16 @@ namespace TwinPlay
                 if (solo != null && episodes.IsRoomPanelOpen)
                     RefreshAddress();
             };
-            window.Loaded += delegate { player.ShowCinema(); };
             solo = new Room(id, Environment.MachineName, episodes.Playlist);
             player.SetRoomAccess(false, true);
             episodes.SetRoomAccess(false, true);
-            SetPlaybackState(solo.Playback);
+            window.Loaded += delegate
+            {
+                player.ShowCinema();
+                // A persisted source can start decoding as soon as the initial state is applied.
+                if (playback == null)
+                    SetPlaybackState(solo.Playback);
+            };
         }
 
         private T Get<T>(string name) where T : FrameworkElement
@@ -229,19 +239,19 @@ namespace TwinPlay
             catch (ArgumentException error) { ShowRoomFeedback(error.Message, true); address.Focus(); return; }
             try
             {
-                guest = new GuestSession(local, roomAddress, id, name, episodes.Playlist,
-                    (session, members) => Dispatch(() =>
+                guest = new GuestSession(local, roomAddress, id, name,
+                    (session, playlist, members, state) => Dispatch(() =>
                     {
-                        if (guest != session)
-                            return;
-                        if (solo != null)
-                            pendingRoster = members;
-                        else
+                        if (guest == session && solo != null)
+                            CompleteGuestAdmission(playlist, members, state);
+                    }), (session, members) => Dispatch(() =>
+                    {
+                        if (guest == session && solo == null)
                             ShowMembers(members, false);
                     }), (session, state) => Dispatch(() =>
                     {
-                        if (guest == session)
-                            ReceiveGuestPlayback(state);
+                        if (guest == session && solo == null)
+                            SetPlaybackState(state);
                     }), (session, latencies) => Dispatch(() => { if (guest == session) SetLatencies(latencies); }),
                     (session, reason) => Dispatch(async () =>
                     {
@@ -268,21 +278,13 @@ namespace TwinPlay
             guest.Start();
         }
 
-        private void ReceiveGuestPlayback(PlaybackState state)
+        private void CompleteGuestAdmission(EpisodePlaylist playlist, Member[] members, PlaybackState state)
         {
-            if (solo != null)
-            {
-                var members = pendingRoster;
-                if (members == null)
-                    return;
-                pendingRoster = null;
-                EnterRoom(false, members.First(member => member.Id == id).CanControlPlayback);
-                ShowMembers(members, false);
-                SetPlaybackState(state, joining: true);
-                guest.UpdatePlaylist(episodes.Playlist);
-            }
-            else
-                SetPlaybackState(state);
+            episodes.ApplyJoinedPlaylist(playlist);
+            RoomLog.Write("GUEST_PLAYLIST_APPLIED length=" + playlist.Length);
+            EnterRoom(false, members.First(member => member.Id == id).CanControlPlayback);
+            ShowMembers(members, false);
+            SetPlaybackState(state, joining: true);
         }
 
         private void Dispatch(Action callback)
@@ -309,7 +311,7 @@ namespace TwinPlay
             latencyTimer.Start();
             Get<TextBlock>("RoomState").Text = asHost ? "房间开放中" : "已加入房间";
             Get<TextBox>("RoomAddress").Text = roomAddress.ToString();
-            exit.Content = asHost ? "结束房间" : "退出房间";
+            exit.Content = asHost ? "解散房间" : "退出房间";
             exit.IsEnabled = true;
             episodes.UpdateRoomPanel();
             ShowRoomFeedback("");
@@ -440,10 +442,32 @@ namespace TwinPlay
             if (row == null || !memberRows.Contains(row))
                 return;
             var action = AutomationProperties.GetAutomationId(button);
-            if (action == "MemberPermission" && host != null)
-                host.SetPlaybackPermission(row.Id, !row.CanControl);
+            if (action == "MemberMore" && host != null && row.PermissionVisibility == Visibility.Visible)
+                OpenMemberMenu(button, row);
             if (action == "MemberCopyPlaylist" && row.CopyVisibility == Visibility.Visible)
                 CopyMemberPlaylist(row.Id);
+        }
+
+        private void OpenMemberMenu(Button button, MemberRow row)
+        {
+            var menu = new ContextMenu
+            {
+                PlacementTarget = button, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                Background = BrushFrom("#191E21"), Foreground = window.Foreground
+            };
+            var permission = new MenuItem { Header = row.PermissionAction };
+            AutomationProperties.SetAutomationId(permission, "MemberPermission");
+            AutomationProperties.SetName(permission, row.PermissionLabel);
+            permission.Click += delegate
+            {
+                menu.IsOpen = false;
+                if (host != null && memberRows.Contains(row))
+                    host.SetPlaybackPermission(row.Id, !row.CanControl);
+            };
+            menu.Items.Add(permission);
+            menu.Closed += delegate { if (button.ContextMenu == menu) button.ContextMenu = null; };
+            button.ContextMenu = menu;
+            menu.IsOpen = true;
         }
 
         private async void CopyMemberPlaylist(Guid donor)
@@ -531,7 +555,6 @@ namespace TwinPlay
                 return Task.CompletedTask;
             host = null;
             guest = null;
-            pendingRoster = null;
             SetPlaylistRequest(Guid.Empty);
 
             if (!closing && solo == null)
@@ -589,12 +612,54 @@ namespace TwinPlay
             finally { cleanup = null; }
         }
 
+        private bool ConfirmRoomExit(bool closePlayer)
+        {
+            if (confirmingRoomExit)
+                return false;
+
+            bool asHost = host != null;
+            var action = asHost ? "解散房间" : "退出房间";
+            var title = action + (closePlayer ? "并关闭播放器？" : "？");
+            var content = new StackPanel { Margin = new Thickness(20), Resources = window.Resources };
+            content.Children.Add(new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeights.SemiBold });
+            if (asHost)
+                content.Children.Add(new TextBlock
+                {
+                    Text = "其他成员将退出房间。", Margin = new Thickness(0, 8, 0, 0), Foreground = Muted
+                });
+            var actions = new StackPanel
+            {
+                Margin = new Thickness(0, 18, 0, 0), Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            var cancel = new Button { Content = "取消", IsCancel = true, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+            var confirm = new Button { Content = action, Foreground = Error };
+            AutomationProperties.SetAutomationId(cancel, "CancelRoomExit");
+            AutomationProperties.SetAutomationId(confirm, "ConfirmRoomExit");
+            actions.Children.Add(cancel);
+            actions.Children.Add(confirm);
+            content.Children.Add(actions);
+            var dialog = new Window
+            {
+                Owner = window, Title = title, Content = content, Width = 360, SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
+                Background = window.Background, Foreground = window.Foreground, FontFamily = window.FontFamily, FontSize = window.FontSize
+            };
+            confirm.Click += delegate { dialog.DialogResult = true; };
+            dialog.SourceInitialized += delegate { UseDarkTitleBar(new WindowInteropHelper(dialog).Handle); };
+            dialog.Loaded += delegate { cancel.Focus(); };
+            confirmingRoomExit = true;
+            try { return dialog.ShowDialog() == true; }
+            finally { confirmingRoomExit = false; }
+        }
+
         private async void OnWindowClosing(object sender, CancelEventArgs args)
         {
             if (closeReady || (!closing && host == null && guest == null && cleanup == null))
                 return;
             args.Cancel = true;
-            if (closing)
+            if (closing || confirmingRoomExit ||
+                ((host != null || guest != null) && !ConfirmRoomExit(closePlayer: true)))
                 return;
             closing = true;
             await ExitCurrentRoom();
@@ -614,13 +679,11 @@ namespace TwinPlay
             public string PermissionAction { get; private set; }
             public string PermissionLabel { get; private set; }
             public Visibility PermissionVisibility { get; private set; }
+            public string MoreLabel { get { return "更多操作 · " + Name; } }
             public string SourceLabel { get; private set; }
             public string CopyLabel { get { return "同步分集表 · " + Name; } }
             public Visibility CopyVisibility { get; private set; }
             public bool CopyEnabled { get; private set; }
-            public Geometry Icon { get; private set; }
-            public Brush IconBackground { get; private set; }
-            public Brush IconFill { get; private set; }
             public event PropertyChangedEventHandler PropertyChanged;
 
             internal MemberRow(Member member, Guid self, bool asHost)
@@ -636,10 +699,6 @@ namespace TwinPlay
                 PermissionVisibility = asHost && !member.IsHost ? Visibility.Visible : Visibility.Collapsed;
                 PermissionAction = CanControl ? "收回控制" : "授予控制";
                 PermissionLabel = PermissionAction + " · " + Name;
-                Icon = Geometry.Parse(member.IsHost ? "M1,4 L5,8 9,2 13,8 17,4 15,14 3,14 Z" :
-                    "M8,0 A3,3 0 1 1 8,6 A3,3 0 1 1 8,0 M1,14 A7,7 0 0 1 15,14 Z");
-                IconBackground = BrushFrom(member.IsHost ? "#2B414E" : "#363F49");
-                IconFill = BrushFrom(member.IsHost ? "#A9DCFA" : "#C9D3DC");
             }
 
             internal void SetPlaylist(Member member, Guid self)

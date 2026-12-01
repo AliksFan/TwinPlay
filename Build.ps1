@@ -1,12 +1,12 @@
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.1.0-preview.25'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.1.0-preview.29'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'TwinPlayBuild\LibVLCSharp'),
     [string]$DependencyManifest
 )
 
 $ErrorActionPreference = 'Stop'
 $target = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\','/')
-foreach ($version in 1..24 | ForEach-Object { "0.1.0-preview.$_" }) {
+foreach ($version in 1..28 | ForEach-Object { "0.1.0-preview.$_" }) {
     $baseline = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "dist\TwinPlay-$version"))
     if ($target -eq $baseline -or $target.StartsWith($baseline + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw "Use a separate output directory from TwinPlay $version."

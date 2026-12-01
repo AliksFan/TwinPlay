@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -17,46 +18,40 @@ namespace TwinPlay
 {
     internal sealed class AlignmentDialog
     {
+        private const int Radius = 5;
+        private const int Count = Radius * 2 + 1;
+
         public readonly AlignmentMedia Media;
         public readonly AlignmentRequest Request;
         private readonly Window owner;
         private readonly Window window;
-        private readonly Slider shift;
-        private readonly TextBox locateAt;
-        private readonly Button locate;
-        private readonly TextBlock locateStatus;
         private readonly Button apply;
-        private readonly Button earlier;
-        private readonly Button later;
-        private readonly TextBlock progress;
+        private readonly TextBlock anchor;
+        private readonly TextBlock hostStatus;
+        private readonly TextBlock referenceCaption;
         private readonly TextBlock previewCaption;
-        private readonly TextBlock candidate;
         private readonly TextBlock trial;
-        private readonly TextBlock previewFeedback;
+        private readonly TextBlock progress;
         private readonly Image referenceImage;
         private readonly Image previewImage;
-        private readonly Button[] buttons = new Button[AlignmentRequest.Count];
-        private readonly Image[] thumbnails = new Image[AlignmentRequest.Count];
-        private readonly TextBlock[] thumbnailStatus = new TextBlock[AlignmentRequest.Count];
-        private readonly ComparisonFrame[] received = new ComparisonFrame[AlignmentRequest.Count];
-        private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+        private readonly Button[] buttons = new Button[Count];
+        private readonly Image[] thumbnails = new Image[Count];
+        private readonly TextBlock[] empty = new TextBlock[Count];
+        private readonly TextBlock[] labels = new TextBlock[Count];
+        private readonly PreviewFrame[] frames = new PreviewFrame[Count];
+        private ComparisonFrame reference;
         private IAlignmentPreview preview;
-        private AlignmentSample local;
-        private int selected = -1;
-        private int count;
-        private double basePosition;
-        private double knownDuration;
-        private int previewVersion;
-        private bool previewing;
-        private bool settingRange;
-        private string previewError;
+        private CancellationTokenSource pending;
+        private double center;
+        private bool closed;
 
         public AlignmentDialog(Window owner, AlignmentMedia media, AlignmentRequest request,
-            Action<AlignmentDialog, double> commit, Action<AlignmentDialog> closed)
+            Action<AlignmentDialog, double> commit, Action<AlignmentDialog> onClosed)
         {
             this.owner = owner;
             Media = media;
             Request = request;
+            center = Media.Offset;
             using (var xaml = Assembly.GetExecutingAssembly().GetManifestResourceStream("TwinPlay.FrameAlignment.xaml"))
                 window = (Window)XamlReader.Load(xaml);
             window.Owner = owner;
@@ -72,280 +67,285 @@ namespace TwinPlay
             };
             window.Closed += delegate
             {
-                lifetime.Cancel();
+                closed = true;
+                if (pending != null)
+                    pending.Cancel();
                 if (preview != null)
                     preview.Dispose();
-                closed(this);
+                onClosed(this);
             };
-            shift = Find<Slider>("PreviewShift");
-            locateAt = Find<TextBox>("PreviewPosition");
-            locate = Find<Button>("LocatePreview");
-            locateStatus = Find<TextBlock>("LocateStatus");
-            earlier = Find<Button>("PreviewEarlier");
-            later = Find<Button>("PreviewLater");
             apply = Find<Button>("ApplyAlignment");
-            progress = Find<TextBlock>("HostProgress");
+            anchor = Find<TextBlock>("AlignmentAnchor");
+            hostStatus = Find<TextBlock>("HostProgress");
+            referenceCaption = Find<TextBlock>("ReferenceCaption");
             previewCaption = Find<TextBlock>("PreviewCaption");
-            candidate = Find<TextBlock>("CandidateOffset");
-            trial = Find<TextBlock>("TrialShift");
-            previewFeedback = Find<TextBlock>("PreviewFeedback");
+            trial = Find<TextBlock>("CandidateOffset");
+            progress = Find<TextBlock>("PreviewFeedback");
             referenceImage = Find<Image>("ReferenceImage");
             previewImage = Find<Image>("PreviewImage");
             BuildFrames(Find<UniformGrid>("AlignmentFrames"));
-            Find<TextBlock>("AlignmentAnchor").Text = "第 " + request.Source.Slot + " 集 · 固定房间时刻 " + Clock(request.Center)
-                + " · 原个人偏移 " + RoomPlayer.SignedOffset(media.Offset) + " 秒";
-            progress.Text = "正在读取房主的 11 个参考时刻…";
-            Find<TextBlock>("ReferenceCaption").Text = "房主参照 · 请选择一张";
-            var origin = request.Center + media.Offset;
-            SetRange(media.Duration, origin, origin);
-            shift.ValueChanged += delegate { if (!settingRange) UpdatePreview(); };
-            earlier.Click += delegate { shift.Value = Math.Round(shift.Value - 0.1, 3); };
-            later.Click += delegate { shift.Value = Math.Round(shift.Value + 0.1, 3); };
-            locate.Click += delegate { LocatePreview(); };
-            locateAt.KeyDown += delegate(object sender, KeyEventArgs args)
+            BindShift("PreviewBackTen", -10);
+            BindShift("PreviewEarlier", -0.1);
+            BindShift("PreviewLater", 0.1);
+            BindShift("PreviewForwardTen", 10);
+            apply.Click += delegate
             {
-                if (args.Key == Key.Enter)
-                {
-                    args.Handled = true;
-                    LocatePreview();
-                }
+                if (apply.IsEnabled)
+                    commit(this, frames[Radius].Offset);
             };
-            apply.Click += delegate { if (apply.IsEnabled) commit(this, Offset); };
-            var cancel = Find<Button>("CancelAlignment");
-            cancel.Click += delegate { Close(); };
-            window.ContentRendered += delegate { UpdatePreview(); };
+            Find<Button>("CancelAlignment").Click += delegate { Close(); };
+            anchor.Text = "第 " + request.Source.Slot + " 集";
+            hostStatus.Text = "正在获取房主当前画面…";
+            UpdateLabels();
         }
 
-        private double Offset { get { return local.Position - Request.PositionAt(selected); } }
-        private double Target { get { return basePosition + shift.Value; } }
-
-        public void Show() { window.Show(); shift.Focus(); }
+        public async void Show()
+        {
+            window.Show();
+            Find<Button>("PreviewEarlier").Focus();
+            var waiting = hostStatus.Text;
+            await Task.Delay(8000);
+            if (!closed && reference == null && hostStatus.Text == waiting)
+                SetStatus(hostStatus, "等待房主画面超时，可以关闭后重新同步。");
+        }
         public void Close() { window.Close(); }
         public void Activate() { window.Activate(); }
 
         private T Find<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
 
+        private void BindShift(string name, double step)
+        {
+            Find<Button>(name).Click += delegate
+            {
+                var current = frames[Radius] == null ? center : frames[Radius].Offset;
+                ChangeCenter(Math.Max(-RoomPlayer.MaxPersonalOffset, Math.Min(RoomPlayer.MaxPersonalOffset, current + step)));
+            };
+        }
+
         private void BuildFrames(UniformGrid filmstrip)
         {
-            for (int index = 0; index < buttons.Length; index++)
+            for (int index = 0; index < Count; index++)
             {
-                int imageIndex = index;
-                var panel = new StackPanel { Margin = new Thickness(2, 3, 2, 2) };
-                var image = new Image { Height = 34, Stretch = Stretch.Uniform };
+                int slot = index;
+                var panel = new StackPanel { Margin = new Thickness(2, 3, 2, 3) };
+                var image = new Image { Stretch = Stretch.Uniform };
                 var placeholder = new TextBlock
                 {
-                    Text = PlaybackState.IsValidPosition(Request.PositionAt(index)) ? "待取" : "越界",
                     FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
                 };
-                var picture = new Grid { Height = 34, Background = Brushes.Black };
+                var picture = new Grid { Height = 38, Background = Brushes.Black };
                 picture.Children.Add(image);
                 picture.Children.Add(placeholder);
                 panel.Children.Add(picture);
-                panel.Children.Add(new TextBlock
-                {
-                    Text = RoomPlayer.SignedOffset(index - AlignmentRequest.Radius) + " 秒", FontSize = 12,
-                    HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0)
-                });
-                var button = new Button
-                {
-                    Padding = new Thickness(0), Margin = new Thickness(0, 0, 4, 0), MinWidth = 0,
-                    IsEnabled = false, Content = panel
-                };
-                AutomationProperties.SetAutomationId(button, "ReferenceSlot" + index);
-                AutomationProperties.SetName(button, "房主参照 " + Clock(Request.PositionAt(index)));
-                button.Click += delegate { Select(imageIndex); };
+                var label = new TextBlock { FontSize = 12, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 3, 0, 0) };
+                panel.Children.Add(label);
+                var button = new Button { Padding = new Thickness(0), Margin = new Thickness(0, 0, 4, 0), MinWidth = 0,
+                    IsEnabled = false, Content = panel };
+                AutomationProperties.SetAutomationId(button, "LocalSlot" + index);
+                button.Click += delegate { ChangeCenter(frames[slot].Offset); };
                 buttons[index] = button;
                 thumbnails[index] = image;
-                thumbnailStatus[index] = placeholder;
+                empty[index] = placeholder;
+                labels[index] = label;
                 filmstrip.Children.Add(button);
             }
+            buttons[Radius].BorderBrush = (Brush)owner.FindResource("Ice");
         }
 
         public void Receive(ComparisonFrame frame)
         {
-            if (received[frame.Index] == null && PlaybackState.IsValidPosition(Request.PositionAt(frame.Index)))
-                received[frame.Index] = frame;
+            if (closed || reference != null)
+                return;
+            var picture = Decode(frame.Jpeg);
+            if (picture == null)
+                return;
+            reference = frame;
+            referenceImage.Source = picture;
+            anchor.Text += " · 固定房间时刻 " + Clock(frame.RoomPosition);
+            referenceCaption.Text = "房主参照 · 片内 " + Clock(frame.LocalPosition);
+            hostStatus.Text = "";
+            RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
+                "GUEST_ALIGNMENT_REFERENCE id={0:N} room={1:F3} local={2:F3}", Request.Id, frame.RoomPosition, frame.LocalPosition));
+            ChangeCenter(center);
         }
 
         public void Receive(AlignmentStatus status)
         {
-            for (int index = 0; index < received.Length; index++)
-            {
-                if (received[index] == null || buttons[index].IsEnabled)
-                    continue;
-                var picture = Decode(received[index].Jpeg);
-                if (picture == null)
-                    continue;
-                thumbnails[index].Source = picture;
-                thumbnailStatus[index].Visibility = Visibility.Collapsed;
-                buttons[index].IsEnabled = true;
-                buttons[index].ToolTip = "房间 " + Clock(Request.PositionAt(index)) + " · 房主片内 " + Clock(received[index].LocalPosition);
-                count++;
-            }
-            if (selected < 0 && count > 0)
-            {
-                int closest = AlignmentRequest.Radius;
-                for (int distance = 0; distance <= AlignmentRequest.Radius; distance++)
-                {
-                    if (buttons[closest - distance].IsEnabled) { Select(closest - distance); break; }
-                    if (buttons[closest + distance].IsEnabled) { Select(closest + distance); break; }
-                }
-            }
-            if (status != AlignmentStatus.Partial)
-            {
-                for (int index = 0; index < buttons.Length; index++)
-                    if (!buttons[index].IsEnabled && PlaybackState.IsValidPosition(Request.PositionAt(index)))
-                        thumbnailStatus[index].Text = "缺格";
-            }
+            if (reference != null)
+                return;
             switch (status)
             {
                 case AlignmentStatus.Unavailable:
-                    progress.Text = "房主视频无法取帧，可能受保护或当前播放器未能读到画面。";
+                case AlignmentStatus.Complete:
+                    SetStatus(hostStatus, "未取得房主当前画面。请确认房主的视频已经显示，再重新同步。");
                     break;
                 case AlignmentStatus.Stale:
-                    progress.Text = "房主的当前集或片源已改变。请关闭后重新对齐。";
+                    SetStatus(hostStatus, "房主的当前集或片源已改变，请重新同步。");
                     break;
                 case AlignmentStatus.Busy:
-                    progress.Text = "上一次请求刚结束。请关闭后重新对齐。";
-                    break;
-                case AlignmentStatus.Partial:
-                    progress.Text = "房主画面 " + count + " / 11 · 正在补取剩余时刻";
-                    break;
-                case AlignmentStatus.Complete:
-                    progress.Text = "房主画面 " + count + " / 11" +
-                        (count == 11 ? "" : " · 缺格表示越界或无法取得");
+                    SetStatus(hostStatus, "上一次请求刚结束，请稍后重新同步。");
                     break;
             }
-            var peer = System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(progress);
-            if (peer != null)
-                peer.RaiseAutomationEvent(System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged);
-            RoomLog.Write("GUEST_ALIGNMENT_BATCH id=" + Request.Id.ToString("N") + " frames=" + count + " status=" + status);
         }
 
-        private void Select(int index)
+        private async void ChangeCenter(double offset)
         {
-            if (selected >= 0)
-                buttons[selected].ClearValue(Control.BorderBrushProperty);
-            selected = index;
-            buttons[index].BorderBrush = (Brush)owner.FindResource("Ice");
-            referenceImage.Source = thumbnails[index].Source;
-            Find<TextBlock>("ReferenceCaption").Text = "房主参照 · 房间 " + Clock(Request.PositionAt(index)) +
-                " · 片内 " + Clock(received[index].LocalPosition);
-            UpdateCandidate();
-        }
-
-        private void SetRange(double duration, double center, double position)
-        {
-            knownDuration = duration;
-            double last = duration > 0 ? Math.Max(0, duration - 0.001) : double.PositiveInfinity;
-            basePosition = Math.Max(0, Math.Min(center, last));
-            settingRange = true;
-            shift.Minimum = -Math.Min(5, basePosition);
-            shift.Maximum = Math.Min(5, last - basePosition);
-            shift.Value = Math.Max(shift.Minimum, Math.Min(shift.Maximum, position - basePosition));
-            settingRange = false;
-            if (!locateAt.IsKeyboardFocusWithin)
-                locateAt.Text = Seconds(basePosition);
-            locateStatus.Text = duration > 0 ? "片内时长 " + Seconds(duration) + " 秒" : "正在读取片源时长…";
-        }
-
-        private void LocatePreview()
-        {
-            double position;
-            if (!(double.TryParse(locateAt.Text.Trim(), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
-                CultureInfo.InvariantCulture, out position) && position >= 0 && position < knownDuration))
-            {
-                locateStatus.Text = "请输入小于 " + Seconds(knownDuration) + " 的非负秒数。";
-                locateAt.Focus();
-                locateAt.SelectAll();
-                return;
-            }
-
-            SetRange(knownDuration, position, position);
-            locateAt.Text = Seconds(basePosition);
-            UpdatePreview();
-        }
-
-        private static string Seconds(double position) { return position.ToString("0.###", CultureInfo.InvariantCulture); }
-
-        private async void UpdatePreview()
-        {
-            previewVersion++;
-            local = null;
-            previewImage.Source = null;
-            RefreshPreviewLabels();
-            UpdateCandidate();
-            if (previewing || previewError != null || lifetime.IsCancellationRequested)
+            center = Math.Round(offset, 3);
+            if (pending != null)
+                pending.Cancel();
+            var previous = (PreviewFrame[])frames.Clone();
+            Array.Clear(frames, 0, Count);
+            UpdateLabels();
+            if (reference == null)
                 return;
 
-            bool failed = false;
-            var token = lifetime.Token;
-            previewing = true;
+            var batch = new CancellationTokenSource();
+            pending = batch;
+            var token = batch.Token;
+            int available = 0;
+            int inRange = 0;
+            var trialCenter = center;
+            RoomLog.Write("GUEST_ALIGNMENT_TRIAL id=" + Request.Id.ToString("N") + " center=" + RoomPlayer.SignedOffset(trialCenter));
+            SetStatus(progress, "正在读取我的画面…");
             try
             {
-                if (preview == null)
-                    preview = Media.Open(owner);
-                while (!token.IsCancellationRequested)
+                preview = preview ?? Media.Open(owner);
+                // Paint previously verified frames whose media time matches this group before starting new seeks.
+                for (int index = 0; index < Count; index++)
                 {
-                    int version = previewVersion;
-                    await System.Threading.Tasks.Task.Delay(55, token);
-                    if (version != previewVersion)
-                        continue;
-                    double target = Target;
-                    var result = await preview.ReadAsync(target, TimeSpan.FromSeconds(Media.Source.IsWeb ? 6 : 2.5), token);
-                    token.ThrowIfCancellationRequested();
-                    if (preview.Duration > 0 && preview.Duration != knownDuration)
-                        SetRange(preview.Duration, basePosition, Target);
-                    if (version != previewVersion || Math.Abs(target - Target) > 0.001)
-                        continue;
-                    if (AlignmentCapture.IsUsable(result, target))
+                    var offsetAtSlot = OffsetAt(index);
+                    var frame = Array.Find(previous, item => item != null && item.Offset == offsetAtSlot) ??
+                        Array.Find(previous, item => item != null && item.RequestedOffset == offsetAtSlot);
+                    if (frame != null)
                     {
-                        previewImage.Source = Decode(result.Jpeg);
-                        if (previewImage.Source != null)
-                        {
-                            local = result;
-                            RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
-                                "GUEST_ALIGNMENT_PREVIEW id={0:N} target={1:F3} local={2:F3}",
-                                Request.Id, target, local.Position));
-                        }
+                        Paint(index, frame);
+                        available++;
                     }
-                    failed = local == null;
-                    break;
                 }
+
+                bool firstRead = true;
+                for (int step = 0; step < Count; step++)
+                {
+                    int index = Radius + (step % 2 == 0 ? step / 2 : -(step + 1) / 2);
+                    double target = reference.RoomPosition + OffsetAt(index);
+                    if (IsOutside(target, preview.Duration))
+                    {
+                        empty[index].Text = "";
+                        buttons[index].ToolTip = "超出我的视频范围";
+                        continue;
+                    }
+                    inRange++;
+                    if (frames[index] != null)
+                        continue;
+
+                    double seconds = Media.Source.IsWeb ? (firstRead ? 7 : 2.4) : 1.3;
+                    firstRead = false;
+                    var sample = await preview.ReadAsync(target, TimeSpan.FromSeconds(seconds), token);
+                    token.ThrowIfCancellationRequested();
+                    var picture = sample == null ? null : Decode(sample.Jpeg);
+                    if (picture == null)
+                    {
+                        bool outside = IsOutside(target, preview.Duration);
+                        if (outside)
+                            inRange--;
+                        empty[index].Text = outside ? "" : "无画面";
+                        buttons[index].ToolTip = outside ? "超出我的视频范围" : "无法读取该时刻";
+                        continue;
+                    }
+                    var actualOffset = Math.Round(sample.Position - reference.RoomPosition, 3);
+                    var result = new PreviewFrame(OffsetAt(index), actualOffset, sample.Position, picture);
+                    Paint(index, result);
+                    available++;
+                    RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
+                        "GUEST_ALIGNMENT_PREVIEW id={0:N} center={1:F3} index={2} target={3:F3} local={4:F3} offset={5:F3}",
+                        Request.Id, trialCenter, index, target, sample.Position, actualOffset));
+                }
+                SetStatus(progress, inRange == 0 ? "这组时刻超出我的视频范围。" :
+                    available == 0 ? "这组时刻没有可读画面，请试试其他偏移。" :
+                    available < inRange ? "部分时刻无法读取。" : "");
             }
             catch (Exception error)
             {
-                if (error is OperationCanceledException && token.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                     return;
-                previewError = error is InvalidOperationException ? error.Message : "当前片源无法读取本机试调画面。";
-                RoomLog.Write("GUEST_ALIGNMENT_PREVIEW_FAILED " + error.GetType().Name + " " + error.Message);
+                for (int index = 0; index < Count; index++)
+                    if (frames[index] == null)
+                        empty[index].Text = IsOutside(reference.RoomPosition + OffsetAt(index), preview == null ? Media.Duration : preview.Duration)
+                            ? "" : "无画面";
+                SetStatus(progress, error is InvalidOperationException ? error.Message : "无法读取我的视频画面。");
+                RoomLog.Write("GUEST_ALIGNMENT_PREVIEW_FAILED id=" + Request.Id.ToString("N") + " " +
+                    error.GetType().Name + " " + error.Message);
             }
-            finally { previewing = false; }
-            if (!token.IsCancellationRequested)
+            finally
             {
-                RefreshPreviewLabels(failed);
-                UpdateCandidate();
+                if (pending == batch)
+                    pending = null;
+                batch.Dispose();
             }
         }
 
-        private void RefreshPreviewLabels(bool failed = false)
+        private double OffsetAt(int index) { return Math.Round(center + index - Radius, 3); }
+
+        private static bool IsOutside(double target, double duration)
         {
-            previewCaption.Text = "本机预览 · 片内 " + Clock(local == null ? Target : local.Position);
-            trial.Text = RoomPlayer.SignedOffset(shift.Value) + " 秒";
-            previewFeedback.Text = previewError ?? (failed ? "这个时刻暂时无法取帧，请试试相邻位置。"
-                : local != null ? "仅在应用后修改当前片源的个人偏移。" : "正在读取本机试调画面…");
-            locateAt.IsEnabled = locate.IsEnabled = previewError == null && knownDuration > 0;
-            shift.IsEnabled = previewError == null && shift.Minimum < shift.Maximum;
-            earlier.IsEnabled = shift.IsEnabled && shift.Value > shift.Minimum;
-            later.IsEnabled = shift.IsEnabled && shift.Value < shift.Maximum;
+            return !PlaybackState.IsValidPosition(target) || duration > 0 && target >= duration;
         }
 
-        private void UpdateCandidate()
+        private void UpdateLabels()
         {
-            bool hasCandidate = selected >= 0 && local != null;
-            apply.IsEnabled = hasCandidate && Math.Abs(Offset) <= RoomPlayer.MaxPersonalOffset;
-            candidate.Text = "新个人偏移 " + (apply.IsEnabled ? RoomPlayer.SignedOffset(Offset) + " 秒"
-                : hasCandidate ? "超出 ±" + Seconds(RoomPlayer.MaxPersonalOffset) + " 秒" : "—");
+            for (int index = 0; index < Count; index++)
+            {
+                thumbnails[index].Source = null;
+                buttons[index].IsEnabled = false;
+                buttons[index].ToolTip = null;
+                if (reference != null)
+                {
+                    bool outside = IsOutside(reference.RoomPosition + OffsetAt(index), preview == null ? Media.Duration : preview.Duration);
+                    empty[index].Text = outside ? "" : "读取中";
+                    if (outside)
+                        buttons[index].ToolTip = "超出我的视频范围";
+                }
+                else
+                    empty[index].Text = "";
+                Label(index, OffsetAt(index));
+            }
+            UpdatePreview();
+        }
+
+        private void Paint(int index, PreviewFrame frame)
+        {
+            frames[index] = frame;
+            thumbnails[index].Source = frame.Picture;
+            empty[index].Text = "";
+            buttons[index].IsEnabled = Math.Abs(frame.Offset) <= RoomPlayer.MaxPersonalOffset;
+            buttons[index].ToolTip = "我的片内 " + Clock(frame.Position);
+            Label(index, frame.Offset);
+            if (index == Radius)
+                UpdatePreview();
+        }
+
+        private void Label(int index, double offset)
+        {
+            labels[index].Text = RoomPlayer.SignedOffset(offset) + " 秒";
+            AutomationProperties.SetName(buttons[index], "我的画面 " + labels[index].Text);
+        }
+
+        private void UpdatePreview()
+        {
+            var frame = frames[Radius];
+            previewImage.Source = frame == null ? null : frame.Picture;
+            previewCaption.Text = frame == null ? "我的画面" : "我的画面 · 片内 " + Clock(frame.Position);
+            trial.Text = "试调偏移 " + RoomPlayer.SignedOffset(frame == null ? center : frame.Offset) + " 秒";
+            apply.IsEnabled = frame != null && Math.Abs(frame.Offset) <= RoomPlayer.MaxPersonalOffset;
+        }
+
+        private static void SetStatus(TextBlock block, string message)
+        {
+            block.Text = message;
+            var peer = System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(block);
+            if (peer != null)
+                peer.RaiseAutomationEvent(System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged);
         }
 
         private static BitmapSource Decode(byte[] jpeg)
@@ -373,12 +373,26 @@ namespace TwinPlay
 
         private static string Clock(double seconds)
         {
-            string sign = seconds < 0 ? "−" : "";
-            var rounded = TimeSpan.FromSeconds(Math.Abs(seconds));
-            string clock = rounded.TotalHours >= 1
+            var rounded = TimeSpan.FromSeconds(seconds);
+            return rounded.TotalHours >= 1
                 ? ((long)rounded.TotalHours).ToString(CultureInfo.InvariantCulture) + rounded.ToString(@"\:mm\:ss\.fff")
                 : rounded.ToString(@"mm\:ss\.fff");
-            return sign + clock;
+        }
+
+        private sealed class PreviewFrame
+        {
+            public readonly double RequestedOffset;
+            public readonly double Offset;
+            public readonly double Position;
+            public readonly BitmapSource Picture;
+
+            public PreviewFrame(double requestedOffset, double offset, double position, BitmapSource picture)
+            {
+                RequestedOffset = requestedOffset;
+                Offset = offset;
+                Position = position;
+                Picture = picture;
+            }
         }
     }
 }

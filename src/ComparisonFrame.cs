@@ -46,20 +46,14 @@ namespace TwinPlay
 
     internal sealed class AlignmentRequest
     {
-        public const int Radius = 5;
-        public const int Count = Radius * 2 + 1;
         public readonly Guid Id;
         public readonly AlignmentSource Source;
-        public readonly double Center;
 
-        public AlignmentRequest(Guid id, AlignmentSource source, double center)
+        public AlignmentRequest(Guid id, AlignmentSource source)
         {
             Id = id;
             Source = source;
-            Center = center;
         }
-
-        public double PositionAt(int index) { return Center + index - Radius; }
 
         public byte[] Encode()
         {
@@ -67,15 +61,14 @@ namespace TwinPlay
             {
                 output.Write(Id.ToByteArray());
                 Source.Write(output);
-                output.Write(Center);
             });
         }
 
         public static AlignmentRequest Read(BinaryReader input)
         {
-            var request = new AlignmentRequest(Wire.ReadId(input), AlignmentSource.Read(input), input.ReadDouble());
+            var request = new AlignmentRequest(Wire.ReadId(input), AlignmentSource.Read(input));
             Wire.RequireEnd(input);
-            if (request.Id == Guid.Empty || request.Source.Id == Guid.Empty || !PlaybackState.IsValidPosition(request.Center))
+            if (request.Id == Guid.Empty || request.Source.Id == Guid.Empty)
                 throw new InvalidDataException("Invalid alignment request.");
             return request;
         }
@@ -99,7 +92,7 @@ namespace TwinPlay
 
     internal enum AlignmentStatus : byte
     {
-        Partial = 1, Complete, Unavailable, Stale, Busy
+        Complete = 1, Unavailable, Stale, Busy
     }
 
     internal sealed class ComparisonFrame
@@ -108,14 +101,14 @@ namespace TwinPlay
         public const int MaxDimension = 640;
         public const int ChunkBytes = 4095;
         public readonly Guid Request;
-        public readonly int Index;
+        public readonly double RoomPosition;
         public readonly double LocalPosition;
         public readonly byte[] Jpeg;
 
-        public ComparisonFrame(Guid request, int index, double localPosition, byte[] jpeg)
+        public ComparisonFrame(Guid request, double roomPosition, double localPosition, byte[] jpeg)
         {
             Request = request;
-            Index = index;
+            RoomPosition = roomPosition;
             LocalPosition = localPosition;
             Jpeg = jpeg;
         }
@@ -126,7 +119,7 @@ namespace TwinPlay
             packets[0] = Wire.Encode(Message.ComparisonHeader, output =>
             {
                 output.Write(Request.ToByteArray());
-                output.Write((byte)Index);
+                output.Write(RoomPosition);
                 output.Write(LocalPosition);
                 output.Write(Jpeg.Length);
             });
@@ -153,14 +146,14 @@ namespace TwinPlay
                 if (pending != null)
                     throw new InvalidDataException("Comparison frame already pending.");
                 var request = Wire.ReadId(input);
-                int index = input.ReadByte();
+                var roomPosition = input.ReadDouble();
                 double localPosition = input.ReadDouble();
                 int length = input.ReadInt32();
                 Wire.RequireEnd(input);
-                if (request == Guid.Empty || index >= AlignmentRequest.Count ||
+                if (request == Guid.Empty || !PlaybackState.IsValidPosition(roomPosition) ||
                     !PlaybackState.IsValidPosition(localPosition) || length < 4 || length > ComparisonFrame.MaxBytes)
                     throw new InvalidDataException("Invalid comparison header.");
-                pending = new ComparisonFrame(request, index, localPosition, new byte[length]);
+                pending = new ComparisonFrame(request, roomPosition, localPosition, new byte[length]);
                 received = 0;
                 return null;
             }

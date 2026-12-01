@@ -1,11 +1,13 @@
 using System;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -13,13 +15,12 @@ namespace TwinPlay
 {
     internal sealed partial class RoomPlayer
     {
-        private static readonly double[] PlaybackRates = { 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2 };
+        private const double ControlsIdleSeconds = 2.75;
+        private const double ControlsTravel = 8;
+        private static readonly Duration ControlsTransition = new Duration(TimeSpan.FromMilliseconds(50));
         private const string SpeakerBody = "M1,7 H5 L10,3 V17 L5,13 H1 Z ";
         private static readonly Geometry Speaker = Geometry.Parse(SpeakerBody + "M13,7 Q16,10 13,13 M16,4 Q22,10 16,16");
         private static readonly Geometry SilentSpeaker = Geometry.Parse(SpeakerBody + "M13,7 L19,13 M19,7 L13,13");
-        private const string Repeat = "M1,9 V7 A3,3 0 0 1 4,4 H17 M14,1 L17,4 14,7 M17,9 V11 A3,3 0 0 1 14,14 H1 M4,11 L1,14 4,17";
-        private static readonly Geometry AutoOn = Geometry.Parse(Repeat);
-        private static readonly Geometry AutoOff = Geometry.Parse(Repeat + " M1,1 L17,17");
         private static readonly Geometry PlayIcon = Geometry.Parse("M4,2 L16,9 4,16 Z");
         private static readonly Geometry PauseIcon = Geometry.Parse("M3,2 H7 V16 H3 Z M11,2 H15 V16 H11 Z");
         private static readonly Geometry ExpandIcon = Geometry.Parse("M7,2 H2 V7 M11,2 H16 V7 M16,11 V16 H11 M2,11 V16 H7");
@@ -30,17 +31,18 @@ namespace TwinPlay
         private Border sidebar, morePanel, roomFeedback, volumeFlyout;
         private PlaybackOverlay overlay;
         private PlayerWindowChrome windowChrome;
-        private Button audioButton, muteButton, autoAdvance, rateButton, skipSettings, subtitles, moreSubtitles,
+        private Button audioButton,
             danmakuButton, fullscreenButton, moreButton, returnFromWeb;
-        private Path speakerIcon, autoAdvanceIcon, playIcon, fullscreenIcon;
+        private Path speakerIcon, playIcon, fullscreenIcon;
         private TextBlock volumeLabel;
         private Slider volume;
-        private bool muted, keyboardNavigation;
+        private bool muted, keyboardNavigation, surfaceClick;
+        private bool controlsVisible = true;
+        private int controlsTransition;
+        private readonly TranslateTransform topControlsOffset = new TranslateTransform();
+        private readonly TranslateTransform bottomControlsOffset = new TranslateTransform();
         private double lastActivity, feedbackUntil;
-        private Point? lastPointer;
-        private MenuItem[] rateItems;
-        private ContextMenu subtitleMenu;
-
+        private Point? lastPointer, surfacePress;
         private T Find<T>(string key) where T : FrameworkElement
         {
             return (T)mainWindow.FindName(key);
@@ -53,13 +55,15 @@ namespace TwinPlay
             chrome = Find<Grid>("MovieChrome");
             videoArea.Children.Remove(chrome);
             overlay = new PlaybackOverlay(window, videoArea, chrome);
-            windowChrome = new PlayerWindowChrome(window, videoArea, chrome);
+            windowChrome = new PlayerWindowChrome(window, overlay.Window, chrome);
+            windowChrome.CaptionDragStarted += delegate { surfacePress = null; };
             sourceBar = Find<Grid>("SourceBar");
+            sourceBar.RenderTransform = topControlsOffset;
+            playbackBar.RenderTransform = bottomControlsOffset;
             sidebar = Find<Border>("MembersPanel");
             morePanel = Find<Border>("MorePanel");
             roomFeedback = Find<Border>("RoomFeedback");
             audioButton = Find<Button>("AudioOptions");
-            muteButton = Find<Button>("MuteAudio");
             speakerIcon = Find<Path>("SpeakerIcon");
             playIcon = Find<Path>("PlayIcon");
             fullscreenIcon = Find<Path>("FullscreenIcon");
@@ -67,79 +71,78 @@ namespace TwinPlay
             volumeControl = Find<Grid>("VolumeControl");
             volumeFlyout = Find<Border>("VolumeFlyout");
             volumeLabel = Find<TextBlock>("AudioVolumeLabel");
-            autoAdvance = Find<Button>("AutoAdvance");
-            autoAdvanceIcon = Find<Path>("AutoAdvanceIcon");
-            rateButton = Find<Button>("PlaybackRate");
-            skipSettings = Find<Button>("SkipSettings");
-            subtitles = Find<Button>("Subtitles");
-            moreSubtitles = Find<Button>("MoreSubtitles");
             danmakuButton = Find<Button>("Danmaku");
             fullscreenButton = Find<Button>("Fullscreen");
             moreButton = Find<Button>("ShowMore");
             returnFromWeb = Find<Button>("ReturnFromWeb");
 
-            volumeControl.MouseEnter += delegate { UpdateVolumeFlyout(); };
-            volumeControl.MouseLeave += delegate { UpdateVolumeFlyout(); };
-            volumeControl.IsKeyboardFocusWithinChanged += delegate { UpdateVolumeFlyout(); };
             audioButton.Click += delegate
             {
-                volumeFlyout.Visibility = Visibility.Visible;
-                volume.Focus();
+                if (!volumeFlyout.IsVisible)
+                {
+                    DismissPanels();
+                    volumeFlyout.Visibility = Visibility.Visible;
+                    return;
+                }
+                muted = !muted;
+                ApplyAudio();
+                UpdateAudioButton();
             };
-            autoAdvance.Click += delegate
-            {
-                if (state != null)
-                    RequestRoomControl(PlaybackAction.SetAutoAdvance, state.AutoAdvance ? 0 : 1);
-            };
-            moreButton.Click += delegate { ToggleMore(); };
-            Find<Button>("CloseMore").Click += delegate { CloseMore(moreButton); };
-            Find<Button>("ShowMembers").Click += delegate { CloseMore(); CloseDanmaku(); };
-            Find<Button>("ShowEpisodes").Click += delegate { CloseMore(); CloseDanmaku(); };
+            InitializeSettings();
+            Find<Button>("ShowMembers").Click += delegate { CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); };
+            Find<Button>("ShowEpisodes").Click += delegate { CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); };
             returnFromWeb.Click += delegate { ToggleWebSettings(); };
-            muteButton.Click += delegate { muted = !muted; ApplyAudio(); UpdateAudioButton(); };
-            volume.IsMoveToPointEnabled = true;
+            volume.PreviewMouseLeftButtonDown += BeginVolumeDrag;
+            volume.PreviewMouseMove += MoveVolumeDrag;
+            volume.PreviewMouseLeftButtonUp += EndVolumeDrag;
             volume.ValueChanged += delegate { ApplyAudio(); UpdateAudioButton(); };
-            skipSettings.Click += delegate { EditSkipDuration(); };
-            subtitles.Click += delegate { OpenSubtitleMenu(subtitles); };
-            moreSubtitles.Click += delegate { OpenSubtitleMenu(moreSubtitles); };
             InitializeDanmakuPanel();
             danmakuButton.Click += delegate { OpenDanmaku(); };
             fullscreenButton.Click += delegate { SetFullscreen(!windowChrome.Fullscreen); };
             fullscreenIcon.Data = ExpandIcon;
-            rateButton.ContextMenu = NewMenu(rateButton);
-            rateItems = new MenuItem[PlaybackRates.Length];
-            for (int i = 0; i < PlaybackRates.Length; i++)
-            {
-                double rate = PlaybackRates[i];
-                rateItems[i] = AddMenuItem(rateButton.ContextMenu, RateLabel(rate),
-                    () => RequestRoomControl(PlaybackAction.SetRate, rate));
-            }
-            rateButton.Click += delegate { rateButton.ContextMenu.IsOpen = true; };
             mainWindow.PreviewKeyDown += OnPlayerKey;
             overlay.Window.PreviewKeyDown += OnPlayerKey;
-            chrome.PreviewMouseMove += OnPointerMove;
-            chrome.PreviewMouseDown += delegate
+            overlay.Window.Deactivated += delegate { CloseVolumeFlyout(); };
+            chrome.QueryCursor += delegate(object sender, QueryCursorEventArgs args)
             {
-                keyboardNavigation = false;
-                UpdateVolumeFlyout();
-                ShowPlaybackControls();
+                if (args.OriginalSource == chrome)
+                {
+                    args.Cursor = controlsVisible ? Cursors.Arrow : Cursors.None;
+                    args.Handled = true;
+                }
             };
-            chrome.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs args)
+            chrome.PreviewMouseMove += delegate { OnPointerActivity(); };
+            chrome.PreviewMouseDown += delegate(object sender, MouseButtonEventArgs args)
             {
-                if (args.OriginalSource != chrome)
-                    return;
-                chrome.Focus();
-                if (args.ClickCount == 2)
+                bool doubleClick = args.ChangedButton == MouseButton.Left && args.ClickCount == 2 && surfaceClick;
+                surfaceClick = false;
+                if (doubleClick)
+                {
+                    // A first click can reveal a control under the second click's position.
                     SetFullscreen(!windowChrome.Fullscreen);
-                else
-                    windowChrome.BeginCaptionDrag(args);
-                args.Handled = true;
+                    args.Handled = true;
+                    return;
+                }
+                keyboardNavigation = false;
+                var pointerTarget = args.OriginalSource as Visual;
+                if (volumeFlyout.IsVisible && (pointerTarget == null ||
+                    pointerTarget != volumeControl && !volumeControl.IsAncestorOf(pointerTarget)))
+                {
+                    CloseVolumeFlyout();
+                    if (args.OriginalSource == chrome && args.ChangedButton == MouseButton.Left)
+                    {
+                        chrome.Focus();
+                        surfaceClick = true;
+                        ShowPlaybackControls();
+                        args.Handled = true;
+                        return;
+                    }
+                }
+                if (args.OriginalSource != chrome || args.ChangedButton != MouseButton.Left)
+                    ShowPlaybackControls();
             };
-            videoArea.SizeChanged += delegate
-            {
-                bool wide = videoArea.ActualWidth >= 630;
-                subtitles.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
-            };
+            chrome.MouseLeftButtonDown += OnSurfaceDown;
+            chrome.MouseLeftButtonUp += OnSurfaceUp;
             UpdateAudioButton();
         }
 
@@ -159,43 +162,21 @@ namespace TwinPlay
             roomFeedback.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
 
-        private void ToggleMore(Control focus = null)
-        {
-            CloseDanmaku();
-            if (morePanel.IsVisible)
-            {
-                CloseMore(moreButton);
-                return;
-            }
-            sidebar.Visibility = Visibility.Collapsed;
-            morePanel.Visibility = Visibility.Visible;
-            (focus ?? Find<Button>("CloseMore")).Focus();
-        }
-
-        private void CloseMore(Control focus = null)
-        {
-            if (!morePanel.IsVisible)
-                return;
-            morePanel.Visibility = Visibility.Collapsed;
-            if (focus != null)
-                focus.Focus();
-            ShowPlaybackControls();
-        }
-
         private void DismissPanels()
         {
+            CloseVolumeFlyout();
             sidebar.Visibility = Visibility.Collapsed;
             CloseMore();
             CloseDanmaku();
-            rateButton.ContextMenu.IsOpen = false;
-            if (subtitleMenu != null)
-                subtitleMenu.IsOpen = false;
+            CloseBiliQualityMenu();
         }
 
         private void SetOfficialPage(bool open)
         {
             DismissPanels();
+            SetControlsVisible(true, animate: false);
             chrome.Background = open ? Brushes.Transparent : SurfaceInput;
+            windowChrome.SetOverlayClickThrough(open);
             sourceBar.Visibility = Visibility.Visible;
             playbackBar.Visibility = Find<Border>("SourceTitle").Visibility =
                 Find<StackPanel>("RoomEpisodeCommands").Visibility = Find<Border>("WindowCommandDivider").Visibility =
@@ -205,20 +186,60 @@ namespace TwinPlay
                 ShowPlaybackControls();
         }
 
-        private void OnPointerMove(object sender, MouseEventArgs args)
+        private void OnPointerActivity()
         {
-            var position = args.GetPosition(chrome);
+            var position = CursorPosition();
             if (lastPointer == position)
                 return;
             lastPointer = position;
             if (web != null && web.Settings)
                 return;
-            if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !volumeControl.IsMouseOver)
+            if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !volumeControl.IsMouseOver &&
+                !morePanel.IsVisible && !danmakuPanel.IsVisible)
                 Keyboard.Focus(chrome);
             keyboardNavigation = false;
-            UpdateVolumeFlyout();
             ShowPlaybackControls();
         }
+
+        private void OnSurfaceDown(object sender, MouseButtonEventArgs args)
+        {
+            surfacePress = null;
+            if (args.OriginalSource != chrome || web != null && web.Settings)
+                return;
+            chrome.Focus();
+            surfacePress = args.GetPosition(chrome);
+            windowChrome.BeginCaptionDrag(args);
+            args.Handled = true;
+        }
+
+        private void OnSurfaceUp(object sender, MouseButtonEventArgs args)
+        {
+            var start = surfacePress;
+            surfacePress = null;
+            if (!start.HasValue || args.OriginalSource != chrome)
+                return;
+            var end = args.GetPosition(chrome);
+            if (Math.Abs(end.X - start.Value.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(end.Y - start.Value.Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                surfaceClick = true;
+                TogglePlaybackControls();
+            }
+            args.Handled = true;
+        }
+
+        private static Point CursorPosition()
+        {
+            NativeCursor cursor;
+            GetCursorPos(out cursor);
+            return new Point(cursor.X, cursor.Y);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeCursor { public int X, Y; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out NativeCursor cursor);
 
         private void TogglePlayback()
         {
@@ -243,12 +264,12 @@ namespace TwinPlay
             }
             if (web != null && web.Settings)
                 return;
+            lastActivity = PlaybackState.Now;
             if (args.Key == Key.Tab)
             {
-                bool moveIntoOverlay = sender == mainWindow || sourceBar.Visibility != Visibility.Visible;
+                bool moveIntoOverlay = sender == mainWindow || !controlsVisible;
                 keyboardNavigation = true;
                 ShowPlaybackControls();
-                UpdateVolumeFlyout();
                 if (moveIntoOverlay)
                 {
                     bool reverse = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
@@ -258,8 +279,8 @@ namespace TwinPlay
                             return;
                         if (!overlay.Window.IsActive)
                             overlay.Window.Activate();
-                        var target = reverse ? (fullscreenButton.IsEnabled ? fullscreenButton : moreButton) :
-                            Find<Button>("ShowMembers");
+                        var target = morePanel.IsVisible ? closeMore : danmakuPanel.IsVisible ? danmakuClose :
+                            reverse ? (fullscreenButton.IsEnabled ? fullscreenButton : moreButton) : Find<Button>("ShowMembers");
                         Keyboard.Focus(target);
                     }));
                     args.Handled = true;
@@ -272,12 +293,15 @@ namespace TwinPlay
             {
                 if (volumeFlyout.IsVisible)
                 {
+                    keyboardNavigation = false;
                     Keyboard.Focus(audioButton);
-                    volumeFlyout.Visibility = Visibility.Collapsed;
+                    CloseVolumeFlyout();
                 }
                 else if (danmakuPanel.IsVisible)
                     CloseDanmaku(returnToMore: true);
-                else if (sidebar.IsVisible || morePanel.IsVisible)
+                else if (morePanel.IsVisible)
+                    BackOrCloseSettings();
+                else if (sidebar.IsVisible)
                 {
                     DismissPanels();
                     Keyboard.Focus(chrome);
@@ -285,6 +309,11 @@ namespace TwinPlay
                 }
                 else if (windowChrome.Fullscreen)
                     SetFullscreen(false);
+                else if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !chrome.IsKeyboardFocused)
+                {
+                    keyboardNavigation = false;
+                    Keyboard.Focus(chrome);
+                }
                 else
                     return;
                 args.Handled = true;
@@ -317,6 +346,16 @@ namespace TwinPlay
         {
             if (web != null && web.Settings)
                 return;
+            if (action == "pointerMove")
+            {
+                OnPointerActivity();
+                return;
+            }
+            if (action == "videoClick")
+            {
+                TogglePlaybackControls();
+                return;
+            }
             ShowPlaybackControls();
             switch (action)
             {
@@ -353,117 +392,74 @@ namespace TwinPlay
             return item;
         }
 
-        private static string RateLabel(double rate)
-        {
-            return rate.ToString("0.##", CultureInfo.InvariantCulture) + "×";
-        }
-
-        private void EditSkipDuration()
-        {
-            if (state == null || holdingForSolo)
-                return;
-            var panel = new StackPanel { Margin = new Thickness(20), Resources = mainWindow.Resources };
-            var access = canControl;
-            var entry = new TextBox
-            {
-                Text = state.SkipIntroSeconds.ToString(CultureInfo.InvariantCulture), MaxLength = 4, IsReadOnly = !access
-            };
-            AutomationProperties.SetAutomationId(entry, "IntroDuration");
-            AutomationProperties.SetName(entry, "跳片头时长（秒）");
-            panel.Children.Add(new TextBlock
-            {
-                Text = "按 O 从当前进度跳片头。输入 0 可关闭快捷跳转。",
-                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
-            });
-            panel.Children.Add(new TextBlock { Text = (inRoom ? "全房跳片头时长" : "跳片头时长") + "（0–3600 秒）", Margin = new Thickness(0, 0, 0, 6) });
-            panel.Children.Add(entry);
-            var validation = new TextBlock
-            {
-                Text = access ? "" : "房主和授权成员可以修改。",
-                Foreground = access ? Brushes.LightPink : mainWindow.Foreground, Margin = new Thickness(0, 6, 0, 8)
-            };
-            panel.Children.Add(validation);
-            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            var save = new Button { Content = "应用", IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
-            AutomationProperties.SetAutomationId(save, "SaveIntroDuration");
-            if (access)
-                buttons.Children.Add(save);
-            buttons.Children.Add(new Button { Content = access ? "取消" : "关闭", IsCancel = true });
-            panel.Children.Add(buttons);
-            var dialog = new Window
-            {
-                Owner = mainWindow, Title = "观看设置", Width = 350, SizeToContent = SizeToContent.Height,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
-                ShowInTaskbar = false, Background = mainWindow.Background, Foreground = mainWindow.Foreground,
-                FontFamily = mainWindow.FontFamily, FontSize = mainWindow.FontSize, Content = panel
-            };
-            int seconds = 0;
-            save.Click += delegate
-            {
-                if (int.TryParse(entry.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds) &&
-                    PlaybackState.IsValidSkipIntroSeconds(seconds))
-                    dialog.DialogResult = true;
-                else
-                {
-                    validation.Text = "请输入 0 至 3600 的整数。";
-                    entry.Focus();
-                    entry.SelectAll();
-                }
-            };
-            dialog.SourceInitialized += delegate { WindowController.UseDarkTitleBar(new System.Windows.Interop.WindowInteropHelper(dialog).Handle); };
-            dialog.Loaded += delegate { entry.Focus(); entry.SelectAll(); };
-            if (dialog.ShowDialog() == true)
-                RequestRoomControl(PlaybackAction.SetSkipIntroSeconds, seconds);
-        }
-
         private void UpdateSharedControls()
         {
-            rateButton.IsEnabled = state != null && !holdingForSolo && canControl;
-            skipSettings.IsEnabled = state != null && !holdingForSolo;
-            double rate = state == null ? 1 : state.Rate;
-            string rateLabel = RateLabel(rate);
-            if (!Equals(rateButton.Content, rateLabel))
-            {
-                rateButton.Content = rateLabel;
-                AutomationProperties.SetName(rateButton, "播放倍速 " + rateLabel);
-            }
-            for (int i = 0; i < rateItems.Length; i++)
-                rateItems[i].IsChecked = rate == PlaybackRates[i];
-            var options = danmakuObserved.HasValue ? (danmakuObserved.Value ? "弹幕开" : "弹幕关") : "弹幕";
-            if (!Equals(danmakuButton.Content, options))
-                danmakuButton.Content = options;
-            danmakuButton.Visibility = web != null ? Visibility.Visible : Visibility.Collapsed;
             bool media = source != null && source.IsAvailable && (web == null || !web.Settings);
-            audioButton.IsEnabled = muteButton.IsEnabled = volume.IsEnabled = media;
+            if (!media)
+                CloseVolumeFlyout();
+            audioButton.IsEnabled = volume.IsEnabled = media;
             fullscreenButton.IsEnabled = media || windowChrome.Fullscreen;
-            autoAdvance.IsEnabled = state != null && !holdingForSolo && canControl;
-            bool advances = state != null && state.AutoAdvance;
-            var autoIcon = advances ? AutoOn : AutoOff;
-            if (autoAdvanceIcon.Data != autoIcon)
-            {
-                autoAdvanceIcon.Data = autoIcon;
-                autoAdvanceIcon.Stroke = (Brush)mainWindow.FindResource(advances ? "CinemaAccent" : "Muted");
-                string label = advances ? "自动连播 · 开" : "自动连播 · 关";
-                autoAdvance.ToolTip = label;
-                AutomationProperties.SetName(autoAdvance, label);
-            }
-            subtitles.IsEnabled = moreSubtitles.IsEnabled = media && (player != null || web != null);
-            danmakuButton.IsEnabled = media;
+            danmakuButton.IsEnabled = media && web != null;
+            UpdateSettings(media);
+            UpdateBiliQualityControl();
         }
 
         private void UpdateAudioButton()
         {
             speakerIcon.Data = muted || volume.Value == 0 ? SilentSpeaker : Speaker;
-            muteButton.Content = muted ? "恢复音量" : "静音";
             volumeLabel.Text = volume.Value.ToString("0", CultureInfo.InvariantCulture);
             AutomationProperties.SetName(audioButton, muted ? "本机音量 · 已静音" : "本机音量");
         }
 
-        private void UpdateVolumeFlyout()
+        private void CloseVolumeFlyout()
         {
-            bool open = audioButton.IsEnabled && (volumeControl.IsMouseOver ||
-                keyboardNavigation && volumeControl.IsKeyboardFocusWithin);
-            volumeFlyout.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            if (volume.IsMouseCaptured)
+                volume.ReleaseMouseCapture();
+            volumeFlyout.Visibility = Visibility.Collapsed;
+        }
+
+        private void BeginVolumeDrag(object sender, MouseButtonEventArgs args)
+        {
+            if (!volume.CaptureMouse())
+                return;
+            volume.Focus();
+            SetVolumeFromPointer(args);
+            args.Handled = true;
+        }
+
+        private void MoveVolumeDrag(object sender, MouseEventArgs args)
+        {
+            if (!volume.IsMouseCaptured || args.LeftButton != MouseButtonState.Pressed)
+                return;
+            SetVolumeFromPointer(args);
+            args.Handled = true;
+        }
+
+        private void SetVolumeFromPointer(MouseEventArgs args)
+        {
+            var track = (Track)volume.Template.FindName("PART_Track", volume);
+            if (track != null)
+                SetVolumeFromTrack(track, args.GetPosition(track).Y);
+        }
+
+        private void SetVolumeFromTrack(Track track, double pointerY)
+        {
+            double thumbHeight = track.Thumb.ActualHeight;
+            double travel = track.ActualHeight - thumbHeight;
+            if (travel <= 0)
+                return;
+            // Keep consecutive moves independent of the thumb's latest layout position.
+            double fraction = (track.ActualHeight - pointerY - thumbHeight / 2) / travel;
+            double level = Math.Max(0, Math.Min(1, fraction));
+            volume.Value = Math.Round(volume.Minimum + level * (volume.Maximum - volume.Minimum));
+        }
+
+        private void EndVolumeDrag(object sender, MouseButtonEventArgs args)
+        {
+            if (!volume.IsMouseCaptured)
+                return;
+            volume.ReleaseMouseCapture();
+            args.Handled = true;
         }
 
         private void ApplyAudio()
@@ -486,7 +482,6 @@ namespace TwinPlay
                 return;
             windowChrome.SetFullscreen(enable);
             DismissPanels();
-            volumeFlyout.Visibility = Visibility.Collapsed;
             fullscreenIcon.Data = enable ? ShrinkIcon : ExpandIcon;
             AutomationProperties.SetName(fullscreenButton, enable ? "退出全屏" : "全屏");
             fullscreenButton.ToolTip = enable ? "退出全屏（Esc 或双击）" : "全屏（双击画面）";
@@ -505,7 +500,71 @@ namespace TwinPlay
             if (web != null && web.Settings)
                 return;
             lastActivity = PlaybackState.Now;
-            sourceBar.Visibility = playbackBar.Visibility = Visibility.Visible;
+            SetControlsVisible(true);
+        }
+
+        private void TogglePlaybackControls()
+        {
+            if (duration <= 0 || cover.IsVisible)
+                return;
+            if (!controlsVisible)
+                ShowPlaybackControls();
+            else
+            {
+                DismissPanels();
+                HidePlaybackControls();
+            }
+        }
+
+        private void HidePlaybackControls()
+        {
+            // WPF can raise a move when focus or the element underneath a stationary cursor changes.
+            lastPointer = CursorPosition();
+            if (chrome.IsKeyboardFocusWithin)
+                Keyboard.Focus(chrome);
+            SetControlsVisible(false);
+        }
+
+        private void SetControlsVisible(bool visible, bool animate = true)
+        {
+            if (controlsVisible == visible && animate)
+                return;
+            controlsVisible = visible;
+            int transition = ++controlsTransition;
+            if (visible)
+                sourceBar.Visibility = playbackBar.Visibility = Visibility.Visible;
+            sourceBar.IsHitTestVisible = playbackBar.IsHitTestVisible = visible;
+            MoveControlBar(sourceBar, topControlsOffset, -ControlsTravel, visible, animate);
+            MoveControlBar(playbackBar, bottomControlsOffset, ControlsTravel, visible, animate, () =>
+            {
+                if (transition == controlsTransition && !controlsVisible)
+                    sourceBar.Visibility = playbackBar.Visibility = Visibility.Collapsed;
+            });
+            if (chrome.IsMouseOver)
+                Mouse.UpdateCursor();
+        }
+
+        private static void MoveControlBar(FrameworkElement bar, TranslateTransform offset, double hiddenOffset,
+            bool visible, bool animate, Action completed = null)
+        {
+            double fromOpacity = bar.Opacity;
+            double fromOffset = offset.Y;
+            double toOpacity = visible ? 1 : 0;
+            double toOffset = visible ? 0 : hiddenOffset;
+            bar.Opacity = toOpacity;
+            offset.Y = toOffset;
+            if (!animate)
+            {
+                bar.BeginAnimation(UIElement.OpacityProperty, null);
+                offset.BeginAnimation(TranslateTransform.YProperty, null);
+                return;
+            }
+            var fade = new DoubleAnimation(fromOpacity, toOpacity, ControlsTransition) { FillBehavior = FillBehavior.Stop };
+            if (completed != null)
+                fade.Completed += delegate { completed(); };
+            bar.BeginAnimation(UIElement.OpacityProperty, fade);
+            offset.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(fromOffset, toOffset, ControlsTransition) { FillBehavior = FillBehavior.Stop });
         }
 
         private void UpdatePlaybackControls()
@@ -515,23 +574,22 @@ namespace TwinPlay
                 roomFeedback.Visibility = Visibility.Collapsed;
             if (web != null && web.Settings)
                 return;
-            if (state == null || !state.Playing || duration == 0 || atEnd)
+            if (duration == 0 || cover.IsVisible)
             {
-                if (playbackBar.Visibility != Visibility.Visible)
+                if (!controlsVisible)
                     ShowPlaybackControls();
                 return;
             }
-            if (now - lastActivity < 2 || dragging || sidebar.IsVisible || morePanel.IsVisible || danmakuPanel.IsVisible ||
-                volumeFlyout.IsVisible ||
-                rateButton.ContextMenu.IsOpen || subtitleMenu != null && subtitleMenu.IsOpen ||
+            if (dragging || Mouse.Captured != null && chrome.IsMouseCaptureWithin || sourceBar.IsMouseOver ||
+                playbackBar.IsMouseOver || sidebar.IsVisible || morePanel.IsVisible || danmakuPanel.IsVisible || volumeFlyout.IsVisible ||
+                biliQualityMenu != null && biliQualityMenu.IsOpen ||
                 keyboardNavigation && chrome.IsKeyboardFocusWithin && !chrome.IsKeyboardFocused)
-                return;
-            if (sourceBar.Visibility == Visibility.Visible)
             {
-                if (chrome.IsKeyboardFocusWithin)
-                    Keyboard.Focus(chrome);
-                sourceBar.Visibility = playbackBar.Visibility = Visibility.Collapsed;
+                lastActivity = now;
+                return;
             }
+            if (controlsVisible && now - lastActivity >= ControlsIdleSeconds)
+                HidePlaybackControls();
         }
     }
 }

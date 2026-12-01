@@ -1,6 +1,9 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace TwinPlay
 {
@@ -19,6 +22,26 @@ namespace TwinPlay
         {
             Position = position;
             Jpeg = jpeg;
+        }
+
+        public static byte[] Encode(BitmapSource bitmap)
+        {
+            for (var scale = 1.0; scale >= 0.25; scale *= 0.75)
+            {
+                BitmapSource picture = scale == 1 ? bitmap : new TransformedBitmap(bitmap, new ScaleTransform(scale, scale));
+                foreach (int quality in new[] { 78, 60, 40, 22 })
+                {
+                    var encoder = new JpegBitmapEncoder { QualityLevel = quality };
+                    encoder.Frames.Add(BitmapFrame.Create(picture));
+                    using (var stream = new MemoryStream())
+                    {
+                        encoder.Save(stream);
+                        if (stream.Length <= ComparisonFrame.MaxBytes)
+                            return stream.ToArray();
+                    }
+                }
+            }
+            return null;
         }
     }
 

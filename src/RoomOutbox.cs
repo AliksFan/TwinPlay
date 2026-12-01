@@ -34,7 +34,7 @@ namespace TwinPlay
         {
             lock (gate)
             {
-                if (completed || images.Count + batch.Length > 2 * AlignmentRequest.Count + 2)
+                if (completed || images.Count + batch.Length > 2)
                     return false;
                 foreach (var item in batch)
                     images.Enqueue(item);

@@ -27,9 +27,12 @@ namespace TwinPlay
         private readonly bool watchInput;
         private readonly IWebView2 control;
         private CoreWebView2 core;
+        private Task initialization;
+        private TaskCompletionSource<bool> attached;
+        private string startingStage;
         private bool disposed;
         private bool navigating;
-        private ulong currentNavigation;
+        private ulong? currentNavigation;
         private int generation;
         private EpisodeSource source;
         public readonly FrameworkElement View;
@@ -89,79 +92,108 @@ namespace TwinPlay
 
         public async Task OpenAsync(EpisodeSource requested)
         {
+            if (disposed)
+                return;
             var revision = ++generation;
             source = requested;
             Error = null;
             NavigationFailed = false;
             navigating = true;
+            currentNavigation = null;
             try
             {
-                if (core == null)
-                {
-                    var env = await GetEnvironmentAsync();
-                    if (disposed)
-                        return;
-                    await control.EnsureCoreWebView2Async(env);
-                    if (disposed)
-                        return;
-                    core = control.CoreWebView2;
-                    RuntimeVersion = env.BrowserVersionString;
-                    core.Settings.AreDefaultContextMenusEnabled = false;
-                    core.Settings.AreBrowserAcceleratorKeysEnabled = false;
-                    core.Settings.AreDevToolsEnabled = false;
-                    core.Settings.IsWebMessageEnabled = watchInput;
-                    if (watchInput)
-                        core.WebMessageReceived += OnWebMessage;
-                    core.Settings.IsStatusBarEnabled = false;
-                    core.NavigationStarting += OnNavigationStarting;
-                    core.NavigationCompleted += OnNavigationCompleted;
-                    core.DOMContentLoaded += delegate(object sender, CoreWebView2DOMContentLoadedEventArgs args)
-                    {
-                        if (args.NavigationId == currentNavigation)
-                            navigating = false;
-                    };
-                    core.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args)
-                    {
-                        args.Handled = true;
-                    };
-                    core.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs args)
-                    {
-                        args.State = CoreWebView2PermissionState.Deny;
-                    };
-                    core.DownloadStarting += delegate(object sender, CoreWebView2DownloadStartingEventArgs args)
-                    {
-                        args.Cancel = true;
-                    };
-                    core.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs args)
-                    {
-                        if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited ||
-                            args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
-                            Error = "B 站页面已关闭，请重新打开视频。";
-                    };
-                    await core.AddScriptToExecuteOnDocumentCreatedAsync(alignmentOnly
-                        ? "(function (alignmentOnly) {\n" + Script.Value + "\n})(true);"
-                        : Script.Value);
-                }
+                if (initialization == null)
+                    initialization = InitializeAsync();
+                await initialization;
                 if (!disposed && revision == generation)
                 {
+                    startingStage = "navigate";
                     core.IsMuted = true;
-                    core.Navigate(source.Url);
+                    core.Navigate(requested.Url);
                 }
             }
             catch (Exception error)
             {
                 if (disposed || revision != generation)
                     return;
-                RoomLog.Write("BILI_WEBVIEW_START_FAILED " + error.GetType().Name + " code=" + error.HResult);
+                RoomLog.Write("BILI_WEBVIEW_START_FAILED " + error.GetType().Name + " code=" + error.HResult +
+                    " stage=" + startingStage);
                 Error = error is WebView2RuntimeNotFoundException
                     ? "请安装 Microsoft Edge WebView2 Runtime 后重新打开 B 站视频。"
                     : "无法打开 B 站页面。请检查 WebView2 Runtime 和浏览资料目录后重试。";
             }
         }
 
+        private async Task InitializeAsync()
+        {
+            if (!View.IsLoaded)
+            {
+                attached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                View.Loaded += OnViewLoaded;
+                await attached.Task;
+                View.Loaded -= OnViewLoaded;
+                attached = null;
+            }
+            if (disposed)
+                return;
+            startingStage = "environment";
+            var env = await GetEnvironmentAsync();
+            if (disposed)
+                return;
+            startingStage = "controller";
+            await control.EnsureCoreWebView2Async(env);
+            if (disposed)
+                return;
+            core = control.CoreWebView2;
+            startingStage = "bridge";
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsWebMessageEnabled = watchInput;
+            if (watchInput)
+                core.WebMessageReceived += OnWebMessage;
+            core.Settings.IsStatusBarEnabled = false;
+            core.NavigationStarting += OnNavigationStarting;
+            core.NavigationCompleted += OnNavigationCompleted;
+            core.DOMContentLoaded += delegate(object sender, CoreWebView2DOMContentLoadedEventArgs args)
+            {
+                if (args.NavigationId == currentNavigation)
+                    navigating = false;
+            };
+            core.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args)
+            {
+                args.Handled = true;
+            };
+            core.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs args)
+            {
+                args.State = CoreWebView2PermissionState.Deny;
+            };
+            core.DownloadStarting += delegate(object sender, CoreWebView2DownloadStartingEventArgs args)
+            {
+                args.Cancel = true;
+            };
+            core.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs args)
+            {
+                if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited ||
+                    args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+                    Error = "B 站页面已关闭，请重新打开视频。";
+            };
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(alignmentOnly
+                ? "(function (alignmentOnly) {\n" + Script.Value + "\n})(true);"
+                : Script.Value);
+            if (!disposed)
+                RuntimeVersion = env.BrowserVersionString;
+        }
+
+        private void OnViewLoaded(object sender, RoutedEventArgs args)
+        {
+            if (attached != null)
+                attached.TrySetResult(true);
+        }
+
         private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs args)
         {
-            if (source == null || !source.MatchesUrl(args.Uri))
+            if (disposed || source == null || !source.MatchesUrl(args.Uri))
             {
                 args.Cancel = true;
                 return;
@@ -219,6 +251,7 @@ namespace TwinPlay
                 case "\"fullscreenToggle\"":
                 case "\"fullscreenExit\"":
                 case "\"pointerMove\"":
+                case "\"videoClick\"":
                     if (MediaInput != null)
                         MediaInput(message.Substring(1, message.Length - 2));
                     break;
@@ -234,11 +267,13 @@ namespace TwinPlay
         }
 
         public async Task<BilibiliSample> StepAsync(double position, bool play, long serial, bool includeParts,
-            double rate = 1, double volume = 1, bool muted = false, string subtitle = "", bool hold = false, bool danmakuOptions = false)
+            double rate = 1, double volume = 1, bool muted = false, string subtitle = "", bool hold = false,
+            bool danmakuOptions = false, int? quality = null, long qualityRequest = 0)
         {
             if (alignmentOnly || disposed || navigating || core == null || Error != null)
                 return null;
             var revision = generation;
+            var navigation = currentNavigation;
             var requested = source;
             if (!requested.MatchesUrl(core.Source))
                 return new BilibiliSample { Mismatch = true };
@@ -247,12 +282,13 @@ namespace TwinPlay
                 bvid = requested.Bvid, part = requested.Part, cid = CommandId(requested.Cid),
                 episodeId = CommandId(requested.EpisodeId), seasonId = CommandId(requested.SeasonId),
                 position, play, serial, pages = includeParts, settings = Settings, roomWatch = watchInput,
-                rate, volume, muted, subtitle, hold, danmakuOptions
+                rate, volume, muted, subtitle, hold, danmakuOptions, quality, qualityRequest
             });
             try
             {
                 var response = await core.ExecuteScriptAsync("window.__twinPlayStep && window.__twinPlayStep(" + command + ")");
-                if (!disposed && revision == generation && !navigating && requested.MatchesUrl(core.Source))
+                if (!disposed && revision == generation && navigation == currentNavigation && !navigating &&
+                    requested.MatchesUrl(core.Source))
                 {
                     BilibiliSample sample;
                     if (TryReadSample(json, response, out sample))
@@ -334,7 +370,7 @@ namespace TwinPlay
             }
         }
 
-        public async Task<BilibiliFrame> CaptureAsync(double position, long serial)
+        public async Task<AlignmentSample> CaptureAsync(long serial)
         {
             if (disposed || navigating || core == null || Error != null || Settings || !source.MatchesUrl(core.Source))
                 return null;
@@ -345,15 +381,20 @@ namespace TwinPlay
                 var command = json.Serialize(new
                 {
                     bvid = requested.Bvid, part = requested.Part, cid = CommandId(requested.Cid),
-                    episodeId = CommandId(requested.EpisodeId), seasonId = CommandId(requested.SeasonId), position, serial
+                    episodeId = CommandId(requested.EpisodeId), seasonId = CommandId(requested.SeasonId), serial,
+                    maxDimension = ComparisonFrame.MaxDimension, maxBase64 = (ComparisonFrame.MaxBytes + 2) / 3 * 4
                 });
                 var response = await core.ExecuteScriptAsync("window.__twinPlayFrame && window.__twinPlayFrame(" + command + ")");
                 if (!disposed && revision == generation && !navigating && !Settings && requested.MatchesUrl(core.Source))
-                    return json.Deserialize<BilibiliFrame>(response);
+                {
+                    var frame = json.Deserialize<BilibiliAlignmentFrame>(response);
+                    return frame == null ? null : frame.ToSample();
+                }
             }
             catch (Exception error)
             {
-                if (!(error is COMException || error is InvalidOperationException || error is ArgumentException))
+                if (!(error is COMException || error is InvalidOperationException || error is ArgumentException ||
+                    error is FormatException))
                     throw;
             }
             return null;
@@ -393,6 +434,8 @@ namespace TwinPlay
                 return;
             disposed = true;
             generation++;
+            if (attached != null)
+                attached.TrySetResult(false);
             ((IDisposable)View).Dispose();
         }
     }
@@ -424,6 +467,8 @@ namespace TwinPlay
         public string Subtitle { get; set; }
         public bool? Danmaku { get; set; }
         public Dictionary<string, BilibiliDanmakuOption> DanmakuOptions { get; set; }
+        public BilibiliQualitySample Quality { get; set; }
+        public string QualityDispatch { get; set; }
 
         public string AccessMessage
         {
@@ -431,12 +476,28 @@ namespace TwinPlay
             {
                 switch (Access)
                 {
-                    case "trial": return "B 站当前仅提供试看。请查看官方页面的登录或会员提示。";
-                    case "unavailable": return "B 站当前未提供正片播放。请查看官方页面的播放提示。";
+                    case "trial": return "B 站当前仅提供试看。请检查 B 站登录和会员权益。";
+                    case "unavailable": return "B 站当前未提供正片播放。请检查片源的播放权限、地区或链接。";
                     default: return null;
                 }
             }
         }
+    }
+
+    internal sealed class BilibiliQualitySample
+    {
+        public int? Selected { get; set; }
+        public int? Actual { get; set; }
+        public BilibiliQualityOption[] Options { get; set; }
+    }
+
+    internal sealed class BilibiliQualityOption
+    {
+        public int Id { get; set; }
+        public string Label { get; set; }
+        public string Badge { get; set; }
+        public bool Login { get; set; }
+        public bool Disabled { get; set; }
     }
 
     internal sealed class BilibiliSubtitleOption
@@ -462,18 +523,20 @@ namespace TwinPlay
         public string Title { get; set; }
     }
 
-    internal sealed class BilibiliFrame
-    {
-        public string Jpeg { get; set; }
-        public double Position { get; set; }
-        public bool Unavailable { get; set; }
-    }
-
     internal sealed class BilibiliAlignmentFrame
     {
         public string Jpeg { get; set; }
         public string Status { get; set; }
         public double Duration { get; set; }
         public double Position { get; set; }
+
+        public AlignmentSample ToSample()
+        {
+            if (string.IsNullOrEmpty(Jpeg) || !PlaybackState.IsValidPosition(Position))
+                return null;
+            var bytes = Convert.FromBase64String(Jpeg);
+            return bytes.Length >= 4 && bytes.Length <= ComparisonFrame.MaxBytes
+                ? new AlignmentSample(Position, bytes) : null;
+        }
     }
 }

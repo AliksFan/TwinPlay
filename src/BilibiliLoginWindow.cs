@@ -22,7 +22,7 @@ namespace TwinPlay
         private readonly TextBlock status;
         private readonly Button retry;
         private readonly DispatcherTimer timeout;
-        private WebView2CompositionControl view;
+        private WebView2 view;
         private CoreWebView2 core;
         private ulong navigationId;
         private bool closed;
@@ -77,11 +77,11 @@ namespace TwinPlay
 
             status.Text = manageAccount ? "正在打开 B 站官方页面…" : "正在打开 B 站官方登录页面…";
             timeout.Start();
-            WebView2CompositionControl opened = null;
+            WebView2 opened = null;
             CoreWebView2Environment environment = null;
             try
             {
-                opened = new WebView2CompositionControl { Focusable = true };
+                opened = new WebView2 { Focusable = true };
                 view = opened;
                 AutomationProperties.SetName(opened, manageAccount ? "B 站官方页面" : "B 站官方登录页面");
                 opened.SizeChanged += delegate

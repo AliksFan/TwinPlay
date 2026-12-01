@@ -124,17 +124,32 @@ namespace TwinPlay
             return slots.Select(slot => slot.ToLocalSource()).ToArray();
         }
 
-        public void Write(BinaryWriter output, bool copying = false)
+        public EpisodePlaylist PublicOnly()
+        {
+            return new EpisodePlaylist(slots.Select(slot => slot.IsShareable ? slot : default(EpisodeReference)).ToArray());
+        }
+
+        public void Write(BinaryWriter output)
         {
             output.Write((ushort)slots.Length);
             foreach (var slot in slots)
-            {
-                var reference = copying && !slot.IsShareable ? default(EpisodeReference) : slot;
-                reference.Write(output);
-            }
+                slot.Write(output);
         }
 
         public static EpisodePlaylist Read(BinaryReader input, bool copying = false)
+        {
+            var playlist = ReadSlots(input, publicOnly: copying);
+            if (copying && !playlist.CanShare)
+                throw new InvalidDataException("A copied playlist must include a public source.");
+            return playlist;
+        }
+
+        public static EpisodePlaylist ReadPublic(BinaryReader input)
+        {
+            return ReadSlots(input, publicOnly: true);
+        }
+
+        private static EpisodePlaylist ReadSlots(BinaryReader input, bool publicOnly)
         {
             int count = input.ReadUInt16();
             if (count > MaxSlots)
@@ -143,13 +158,10 @@ namespace TwinPlay
             for (int i = 0; i < count; i++)
             {
                 slots[i] = EpisodeReference.Read(input);
-                if (copying && slots[i].Kind == EpisodeKind.Local)
-                    throw new InvalidDataException("A copied playlist cannot include local sources.");
+                if (publicOnly && slots[i].Kind == EpisodeKind.Local)
+                    throw new InvalidDataException("A public playlist cannot include local sources.");
             }
-            var result = new EpisodePlaylist(slots);
-            if (copying && !result.CanShare)
-                throw new InvalidDataException("A copied playlist must include a public source.");
-            return result;
+            return new EpisodePlaylist(slots);
         }
     }
 }

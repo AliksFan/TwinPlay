@@ -2,7 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="TwinPlay" Width="960" Height="640" MinWidth="480" MinHeight="370"
         WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
-        Background="#101214" Foreground="#F1F4F7"
+        Background="#08090A" Foreground="#F1F4F7"
         FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="15" UseLayoutRounding="True">
   <Window.Resources>
     <SolidColorBrush x:Key="Ink" Color="#F1F4F7" />
@@ -11,7 +11,9 @@
     <SolidColorBrush x:Key="Line" Color="#363E46" />
     <SolidColorBrush x:Key="Panel" Color="#191D21" />
     <SolidColorBrush x:Key="CinemaAccent" Color="#B1F2DF" />
+    <SolidColorBrush x:Key="EpisodeError" Color="#F2C4BE" />
     <SolidColorBrush x:Key="CinemaGlass" Color="#E5111517" />
+    <SolidColorBrush x:Key="SettingsSelected" Color="#30463D" />
     <Style TargetType="TextBlock">
       <Setter Property="Foreground" Value="{StaticResource Ink}" />
     </Style>
@@ -34,6 +36,7 @@
       <Setter Property="MinHeight" Value="44" />
       <Setter Property="MinWidth" Value="76" />
       <Setter Property="Padding" Value="16,0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="Cursor" Value="Hand" />
       <Setter Property="Template">
         <Setter.Value>
@@ -41,7 +44,8 @@
             <Border x:Name="Outline" Background="{TemplateBinding Background}"
                     BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
                     Padding="{TemplateBinding Padding}" CornerRadius="6">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True" />
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="Center" RecognizesAccessKey="True" />
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
@@ -79,6 +83,33 @@
         <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#A53B42" /></Trigger>
       </Style.Triggers>
     </Style>
+    <Style x:Key="SettingsRow" TargetType="Button" BasedOn="{StaticResource CinemaButton}">
+      <Setter Property="MinHeight" Value="32" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="FontSize" Value="14" />
+      <Style.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#17FFFFFF" /></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="SettingsGroupTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="#A0B4AC" />
+      <Setter Property="Margin" Value="8,5,8,2" />
+    </Style>
+    <Style x:Key="SettingsValue" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="#BBC8C3" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+      <Setter Property="MaxWidth" Value="150" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style x:Key="SettingsArrow" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#A0B4AC" />
+      <Setter Property="Text" Value="›" />
+      <Setter Property="FontSize" Value="18" />
+      <Setter Property="Margin" Value="9,0,1,0" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
     <Style x:Key="CinemaGroup" TargetType="Border">
       <Setter Property="Background" Value="{StaticResource CinemaGlass}" />
       <Setter Property="BorderBrush" Value="#37FFFFFF" />
@@ -91,6 +122,40 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RepeatButton"><Border Background="Transparent" /></ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PlaylistHistoryMenu" TargetType="ContextMenu">
+      <Setter Property="MaxHeight" Value="330" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}"
+                    BorderThickness="1" CornerRadius="6" Padding="3">
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle" />
+              </ScrollViewer>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PlaylistHistoryEntry" TargetType="MenuItem">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="MenuItem">
+            <Border x:Name="HistoryCell" Background="Transparent" Padding="8,5" CornerRadius="4">
+              <ContentPresenter ContentSource="Header" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="HistoryCell" Property="Background" Value="{StaticResource SettingsSelected}" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="HistoryCell" Property="Opacity" Value="0.65" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
@@ -238,12 +303,13 @@
       </Style.Triggers>
     </Style>
   </Window.Resources>
+  <Grid Background="#08090A">
   <Grid x:Name="VideoArea" Background="#08090A" ClipToBounds="True" Focusable="True" InputMethod.IsInputMethodEnabled="False"
         AutomationProperties.Name="视频画面">
     <Grid x:Name="VideoSurface" />
 
     <!-- The same controls are mounted in an owned, per-pixel layered window above both native video presenters. -->
-    <Grid x:Name="MovieChrome" Background="#01000000" Focusable="True" InputMethod.IsInputMethodEnabled="False"
+    <Grid x:Name="MovieChrome" Background="#01000000" Focusable="True" FocusVisualStyle="{x:Null}" InputMethod.IsInputMethodEnabled="False"
           KeyboardNavigation.TabNavigation="Cycle"
           AutomationProperties.Name="视频画面">
       <Border x:Name="MediaCover" Panel.ZIndex="0" HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -317,9 +383,19 @@
                 Minimum="0" Maximum="1" SmallChange="5" LargeChange="15" />
         <Border Grid.Row="1" HorizontalAlignment="Left" Style="{StaticResource CinemaGroup}">
           <StackPanel Orientation="Horizontal">
+            <Button x:Name="PreviousEpisode" AutomationProperties.AutomationId="PreviousEpisode"
+                    Style="{StaticResource CinemaButton}" AutomationProperties.Name="上一集" ToolTip="上一集">
+              <Path Data="M2,2 H4 V16 H2 Z M16,2 L6,9 16,16 Z" Width="16" Height="16"
+                    Stretch="Uniform" Fill="{StaticResource Ink}" />
+            </Button>
             <Button x:Name="TogglePlay" AutomationProperties.AutomationId="TogglePlay"
                     Style="{StaticResource CinemaButton}" AutomationProperties.Name="播放" ToolTip="播放 / 暂停（空格）">
               <Path x:Name="PlayIcon" Width="16" Height="16" Stretch="Uniform" Fill="{StaticResource CinemaAccent}" />
+            </Button>
+            <Button x:Name="NextEpisode" AutomationProperties.AutomationId="NextEpisode"
+                    Style="{StaticResource CinemaButton}" AutomationProperties.Name="下一集" ToolTip="下一集">
+              <Path Data="M2,2 L12,9 2,16 Z M14,2 H16 V16 H14 Z" Width="16" Height="16"
+                    Stretch="Uniform" Fill="{StaticResource Ink}" />
             </Button>
             <TextBlock x:Name="PlayerTime" AutomationProperties.AutomationId="PlayerTime" Margin="3,0,7,0"
                        Text="— / —" FontFamily="Consolas" FontSize="13" VerticalAlignment="Center" />
@@ -327,11 +403,6 @@
         </Border>
         <Border Grid.Row="1" HorizontalAlignment="Right" Style="{StaticResource CinemaGroup}">
           <StackPanel Orientation="Horizontal">
-            <Button x:Name="AutoAdvance" AutomationProperties.AutomationId="AutoAdvance" Style="{StaticResource CinemaButton}"
-                    AutomationProperties.Name="自动连播 · 关" ToolTipService.ShowOnDisabled="True">
-              <Path x:Name="AutoAdvanceIcon" Stroke="{StaticResource Ink}" StrokeThickness="1.5" StrokeLineJoin="Round"
-                    StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="19" Height="19" Stretch="Uniform" />
-            </Button>
             <Grid x:Name="VolumeControl" Panel.ZIndex="1">
               <Button x:Name="AudioOptions" AutomationProperties.AutomationId="AudioOptions" Style="{StaticResource CinemaButton}"
                       AutomationProperties.Name="本机音量" ToolTip="本机音量">
@@ -339,9 +410,10 @@
                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="19" Height="19" Stretch="Uniform" />
               </Button>
               <Canvas VerticalAlignment="Top" HorizontalAlignment="Center" Width="0" Height="0">
-                <Border x:Name="VolumeFlyout" AutomationProperties.Name="本机音量调节" Canvas.Left="-39" Canvas.Bottom="-1"
-                        Width="78" Visibility="Collapsed" Background="{StaticResource Panel}"
-                        BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9" Padding="7,6">
+                <Border x:Name="VolumeFlyout" AutomationProperties.AutomationId="VolumeFlyout"
+                        AutomationProperties.Name="本机音量调节" Canvas.Left="-23" Canvas.Bottom="-1"
+                        Width="46" Visibility="Collapsed" Background="{StaticResource Panel}"
+                        BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9" Padding="5,6">
                   <StackPanel HorizontalAlignment="Center" KeyboardNavigation.TabNavigation="Continue">
                     <TextBlock x:Name="AudioVolumeLabel" AutomationProperties.AutomationId="AudioVolumeLabel"
                                Text="100" HorizontalAlignment="Center" FontFamily="Consolas" FontSize="13" />
@@ -349,18 +421,12 @@
                             Minimum="0" Maximum="100" Value="100" SmallChange="5" LargeChange="10" TickFrequency="1"
                             IsSnapToTickEnabled="True" Orientation="Vertical" Height="86" Width="30" Margin="0,3,0,3"
                             Style="{StaticResource VolumeSlider}" />
-                    <Button x:Name="MuteAudio" AutomationProperties.AutomationId="MuteAudio" Content="静音"
-                            MinWidth="0" MinHeight="30" Padding="4,0" FontSize="12" />
                   </StackPanel>
                 </Border>
               </Canvas>
             </Grid>
-            <Button x:Name="PlaybackRate" AutomationProperties.AutomationId="PlaybackRate" Content="1×"
-                    AutomationProperties.Name="房间倍速 1×" Style="{StaticResource CinemaButton}" ToolTip="房间播放倍速" />
-            <Button x:Name="Subtitles" AutomationProperties.AutomationId="Subtitles" Content="字幕"
-                    Style="{StaticResource CinemaButton}" />
             <Button x:Name="ShowMore" AutomationProperties.AutomationId="ShowMore"
-                    Style="{StaticResource CinemaButton}" AutomationProperties.Name="观看选项" ToolTip="观看选项">
+                    Style="{StaticResource CinemaButton}" AutomationProperties.Name="观看设置" ToolTip="观看设置">
               <Path Data="M8,1 H12 L12.6,3.6 L14.1,4.5 L16.7,3.7 L18.7,7.2 L16.7,9 V11 L18.7,12.8 L16.7,16.3 L14.1,15.5 L12.6,16.4 L12,19 H8 L7.4,16.4 L5.9,15.5 L3.3,16.3 L1.3,12.8 L3.3,11 V9 L1.3,7.2 L3.3,3.7 L5.9,4.5 L7.4,3.6 Z M13,10 A3,3 0 1 1 7,10 A3,3 0 1 1 13,10"
                     Stroke="{StaticResource Ink}" StrokeThickness="1.45" StrokeLineJoin="Round"
                     Width="19" Height="19" Stretch="Uniform" />
@@ -374,52 +440,135 @@
         </Border>
       </Grid>
 
-      <Grid Margin="16,64,16,88" Panel.ZIndex="2" HorizontalAlignment="Right" Width="360">
-        <Border x:Name="MorePanel" Background="#191D20" BorderBrush="#4C5657" BorderThickness="1"
-                CornerRadius="10" Padding="11,8" VerticalAlignment="Bottom" Visibility="Collapsed">
-          <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel KeyboardNavigation.TabNavigation="Continue">
-              <DockPanel Margin="0,0,0,5">
-                <Button x:Name="CloseMore" DockPanel.Dock="Right" Content="×" Style="{StaticResource CinemaButton}"
-                        AutomationProperties.Name="关闭观看选项" ToolTip="关闭" />
-                <TextBlock Text="观看选项" FontWeight="SemiBold" VerticalAlignment="Center" />
-              </DockPanel>
-              <WrapPanel>
-                <Button x:Name="MoreSubtitles" Content="字幕" Style="{StaticResource PlayerButton}" />
-                <Button x:Name="Danmaku" AutomationProperties.AutomationId="Danmaku" Content="弹幕" Visibility="Collapsed"
-                        Style="{StaticResource PlayerButton}" />
-                <Button x:Name="RoomLogin" AutomationProperties.AutomationId="RoomLogin" Content="登录 B 站"
-                        Style="{StaticResource PlayerButton}" />
-                <Button x:Name="BilibiliSettings" AutomationProperties.AutomationId="BilibiliSettings" Content="B 站设置"
-                        Visibility="Collapsed" Style="{StaticResource PlayerButton}" />
-              </WrapPanel>
-              <Button x:Name="SkipSettings" AutomationProperties.AutomationId="SkipSettings" Content="设置 · 跳片头 (O)"
-                      HorizontalAlignment="Left" Style="{StaticResource PlayerButton}" />
-              <Grid Margin="0,4,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <WrapPanel x:Name="CalibrationBar">
-                  <TextBlock Text="个人偏移（秒）" FontSize="13" VerticalAlignment="Center" Margin="0,0,4,4" />
+      <Border x:Name="MorePanel" AutomationProperties.AutomationId="MorePanel"
+              Background="#191E21" BorderBrush="#3C4648" BorderThickness="1"
+              CornerRadius="10" Padding="10,8,10,9" Margin="16,60,24,88" Width="334"
+              HorizontalAlignment="Right" VerticalAlignment="Bottom" Panel.ZIndex="2" Visibility="Collapsed">
+        <DockPanel KeyboardNavigation.TabNavigation="Cycle">
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+            <Button x:Name="BackMore" DockPanel.Dock="Left" Content="‹" Visibility="Collapsed"
+                    AutomationProperties.AutomationId="BackMore" AutomationProperties.Name="返回观看设置"
+                    MinWidth="32" MinHeight="32" FontSize="21" Style="{StaticResource CinemaButton}" />
+            <Button x:Name="CloseMore" DockPanel.Dock="Right" Content="×"
+                    AutomationProperties.AutomationId="CloseMore" AutomationProperties.Name="关闭观看设置"
+                    MinWidth="32" MinHeight="32" FontSize="18" Style="{StaticResource CinemaButton}" />
+            <TextBlock x:Name="SettingsTitle" Text="观看设置" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                       Margin="6,0,0,0" VerticalAlignment="Center" />
+          </DockPanel>
+          <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+              <StackPanel x:Name="SettingsHome">
+                <TextBlock Text="房间播放" Style="{StaticResource SettingsGroupTitle}" />
+                <Button x:Name="PlaybackRate" AutomationProperties.AutomationId="PlaybackRate"
+                        AutomationProperties.Name="播放倍速" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                    <TextBlock x:Name="PlaybackRateValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="播放倍速" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Button x:Name="AutoAdvance" AutomationProperties.AutomationId="AutoAdvance" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <Border x:Name="AutoAdvanceTrack" DockPanel.Dock="Right" Width="30" Height="17" CornerRadius="9"
+                            Background="#505B5C" VerticalAlignment="Center" Padding="3" Margin="0,0,1,0">
+                      <Ellipse x:Name="AutoAdvanceThumb" Width="11" Height="11" Fill="White" HorizontalAlignment="Left" />
+                    </Border>
+                    <TextBlock Text="自动连播" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Button x:Name="SkipSettings" AutomationProperties.AutomationId="SkipSettings"
+                        AutomationProperties.Name="跳片头时长" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                    <TextBlock x:Name="SkipSettingsValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="跳片头时长" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Border Height="1" Margin="0,5,0,1" Background="#343C3E" />
+                <TextBlock Text="我的画面" Style="{StaticResource SettingsGroupTitle}" />
+                <Button x:Name="Subtitles" AutomationProperties.AutomationId="Subtitles"
+                        AutomationProperties.Name="字幕" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                    <TextBlock x:Name="SubtitlesValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="字幕" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Button x:Name="OffsetSettings" AutomationProperties.AutomationId="OffsetSettings"
+                        AutomationProperties.Name="个人偏移" Style="{StaticResource SettingsRow}" ToolTipService.ShowOnDisabled="True">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                    <TextBlock x:Name="OffsetSettingsValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="个人偏移" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <StackPanel x:Name="BiliSettingsGroup" AutomationProperties.AutomationId="BiliSettingsGroup" Visibility="Collapsed">
+                  <Border Height="1" Margin="0,5,0,1" Background="#343C3E" />
+                  <TextBlock Text="B 站" Style="{StaticResource SettingsGroupTitle}" />
+                  <Button x:Name="BiliQuality" AutomationProperties.AutomationId="BiliQuality"
+                          AutomationProperties.Name="清晰度" Style="{StaticResource SettingsRow}">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                      <TextBlock x:Name="BiliQualityValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                      <TextBlock Text="清晰度" VerticalAlignment="Center" />
+                    </DockPanel>
+                  </Button>
+                  <Button x:Name="Danmaku" AutomationProperties.AutomationId="Danmaku"
+                          AutomationProperties.Name="弹幕" Style="{StaticResource SettingsRow}">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                      <TextBlock x:Name="DanmakuValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                      <TextBlock Text="弹幕" VerticalAlignment="Center" />
+                    </DockPanel>
+                  </Button>
+                  <Button x:Name="RoomLogin" AutomationProperties.AutomationId="RoomLogin"
+                          AutomationProperties.Name="登录 B 站" Style="{StaticResource SettingsRow}">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                      <TextBlock x:Name="RoomLoginValue" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                      <TextBlock Text="账号" VerticalAlignment="Center" />
+                    </DockPanel>
+                  </Button>
+                </StackPanel>
+              </StackPanel>
+              <StackPanel x:Name="SettingsOptions" Visibility="Collapsed" />
+              <StackPanel x:Name="IntroSettingsPage" Visibility="Collapsed" Margin="6,4,6,2">
+                <TextBlock Text="跳过时长（秒）" FontSize="13" Margin="0,0,0,5" />
+                <StackPanel Orientation="Horizontal">
+                  <TextBox x:Name="IntroDuration" AutomationProperties.AutomationId="IntroDuration"
+                           AutomationProperties.Name="跳片头时长（秒）" Width="90" MinHeight="36"
+                           MaxLength="4" Margin="0,0,8,0" />
+                  <Button x:Name="SaveIntroDuration" AutomationProperties.AutomationId="SaveIntroDuration"
+                          Content="应用" Style="{StaticResource PlayerButton}" Margin="0" MinHeight="36" />
+                </StackPanel>
+                <TextBlock Text="按 O 从当前进度跳片头。输入 0 可关闭快捷跳转。"
+                           FontSize="12" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,8,0,0" />
+                <TextBlock x:Name="IntroValidation" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0" />
+              </StackPanel>
+              <StackPanel x:Name="CalibrationBar" Visibility="Collapsed" Margin="6,4,6,2">
+                <TextBlock Text="当前偏移（秒）" FontSize="13" Margin="0,0,0,5" />
+                <WrapPanel>
                   <TextBox x:Name="PersonalOffset" AutomationProperties.AutomationId="PersonalOffset"
-                           AutomationProperties.Name="个人偏移（秒）" Width="56" Height="36" MinHeight="36" MaxLength="16"
-                           Padding="4,2" Margin="0,0,5,4" InputMethod.IsInputMethodEnabled="True"
+                           AutomationProperties.Name="个人偏移（秒）" Width="90" MinHeight="36" MaxLength="16"
+                           Padding="8,2" Margin="0,0,8,4" InputMethod.IsInputMethodEnabled="True"
                            ToolTip="正值让本机画面提前，负值让本机画面延后" />
                   <Button x:Name="ApplyPersonalOffset" AutomationProperties.AutomationId="ApplyPersonalOffset"
-                          Content="应用" Style="{StaticResource PlayerButton}" />
+                          Content="应用" MinHeight="36" Style="{StaticResource PlayerButton}" />
                   <Button x:Name="ResetPersonalOffset" AutomationProperties.AutomationId="ResetPersonalOffset"
-                          Content="归零" Style="{StaticResource PlayerButton}" />
+                          Content="归零" MinHeight="36" Style="{StaticResource PlayerButton}" />
                 </WrapPanel>
-                <Button x:Name="AlignFrames" AutomationProperties.AutomationId="AlignFrames" Content="画面对照"
-                        Grid.Column="1" VerticalAlignment="Top" Foreground="{StaticResource CinemaAccent}"
-                        BorderBrush="#57877A" Style="{StaticResource PlayerButton}" />
-              </Grid>
+                <Button x:Name="AlignFrames" AutomationProperties.AutomationId="AlignFrames" Content="同步"
+                        HorizontalAlignment="Left" Foreground="{StaticResource CinemaAccent}"
+                        BorderBrush="#57877A" Style="{StaticResource PlayerButton}" Margin="0,5,0,0" />
+              </StackPanel>
               <TextBlock x:Name="PlayerStatus" AutomationProperties.AutomationId="PlayerStatus" Foreground="{StaticResource Muted}"
-                         FontSize="12" TextWrapping="Wrap" Margin="0,4,0,2" />
+                         FontSize="12" TextWrapping="Wrap" Margin="8,5,8,0" Visibility="Collapsed" />
             </StackPanel>
           </ScrollViewer>
-        </Border>
-      </Grid>
+        </DockPanel>
+      </Border>
       <Border x:Name="DanmakuPanel" AutomationProperties.AutomationId="DanmakuPanel"
-              Panel.ZIndex="2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Width="346" Margin="16,60,16,76"
+              Panel.ZIndex="2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Width="334" Margin="16,60,24,88"
               Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="1"
               CornerRadius="10" Padding="14,9" Visibility="Collapsed" />
       <Button x:Name="ReturnFromWeb" AutomationProperties.AutomationId="ReturnFromWeb" Content="返回观看"
@@ -438,20 +587,6 @@
             <DockPanel Margin="0,0,0,5">
               <Button x:Name="CloseSidebar" DockPanel.Dock="Right" Content="×" Style="{StaticResource CinemaButton}"
                       AutomationProperties.Name="收起面板" ToolTip="收起面板" />
-              <StackPanel x:Name="EpisodeImportActions" DockPanel.Dock="Right" Orientation="Horizontal" Visibility="Collapsed">
-                <Button x:Name="OpenBilibili" AutomationProperties.AutomationId="OpenBilibili" AutomationProperties.Name="添加 B 站视频"
-                        ToolTip="添加 B 站视频" Style="{StaticResource CinemaButton}" MinWidth="33" Padding="5,0">
-                  <Path Width="20" Height="18" Stretch="Uniform" Stroke="{StaticResource Ink}" StrokeThickness="1.6"
-                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                        Data="M4,6 L17,6 Q19,6 19,8 L19,15 Q19,17 17,17 L4,17 Q2,17 2,15 L2,8 Q2,6 4,6 Z M7,2 L10.5,6 14,2 M7,11 L8,11 M13,11 L14,11" />
-                </Button>
-                <Button x:Name="ImportFiles" AutomationProperties.AutomationId="ImportFiles" AutomationProperties.Name="批量选视频"
-                        ToolTip="批量选视频" Style="{StaticResource CinemaButton}" MinWidth="33" Padding="5,0">
-                  <Path Width="20" Height="18" Stretch="Uniform" Stroke="{StaticResource Ink}" StrokeThickness="1.6"
-                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                        Data="M4,2 L14,2 Q16,2 16,4 L16,11 Q16,13 14,13 L4,13 Q2,13 2,11 L2,4 Q2,2 4,2 Z M8,5 L12,7.5 8,10 Z M19,6 L19,14 Q19,16 17,16 L7,16" />
-                </Button>
-              </StackPanel>
               <TextBlock x:Name="SidebarTitle" FontWeight="SemiBold" VerticalAlignment="Center" />
             </DockPanel>
             <ScrollViewer x:Name="RoomSetup" Grid.Row="1" VerticalScrollBarVisibility="Auto"
@@ -487,49 +622,100 @@
               <ItemsControl x:Name="Members" AutomationProperties.AutomationId="Members" AutomationProperties.Name="房间成员">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
-                    <Border Background="#22282E" BorderBrush="#333D46" BorderThickness="1" CornerRadius="6" Margin="0,0,0,7" Padding="10,9">
+                    <Border Background="#22282E" BorderBrush="#333D46" BorderThickness="1" CornerRadius="6"
+                            Margin="0,0,0,6" Padding="8,4,5,6">
                       <Grid>
                         <Grid.ColumnDefinitions>
-                          <ColumnDefinition Width="34" />
                           <ColumnDefinition Width="*" />
+                          <ColumnDefinition Width="Auto" />
+                          <ColumnDefinition Width="Auto" />
+                          <ColumnDefinition Width="Auto" />
+                          <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Border Background="{Binding IconBackground}" Width="30" Height="30" CornerRadius="15" HorizontalAlignment="Left">
-                          <Path Data="{Binding Icon}" Fill="{Binding IconFill}" Width="15" Height="15" Stretch="Uniform"
-                                HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <StackPanel Grid.Column="1" Margin="6,0,0,0">
-                          <TextBlock Text="{Binding Name}" AutomationProperties.AutomationId="MemberName"
-                                     TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" FontWeight="SemiBold" />
-                          <DockPanel Margin="0,2,0,0">
-                            <TextBlock DockPanel.Dock="Right" Text="{Binding Latency}" AutomationProperties.AutomationId="MemberLatency"
-                                       Foreground="{StaticResource Muted}" FontSize="13" Margin="6,0,0,0"
-                                       TextAlignment="Right" MinWidth="52" Visibility="{Binding LatencyVisibility}"
-                                       ToolTip="客机到房主的往返延迟" />
-                            <TextBlock Text="{Binding Detail}" AutomationProperties.AutomationId="MemberRole"
-                                       TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" FontSize="13" />
-                          </DockPanel>
-                          <TextBlock Text="{Binding SourceLabel}" AutomationProperties.AutomationId="MemberSource"
-                                     TextWrapping="Wrap" Foreground="#DAE6E2" FontSize="13" Margin="0,4,0,0" />
-                          <WrapPanel Margin="0,5,0,0">
-                            <Button Content="{Binding PermissionAction}" AutomationProperties.AutomationId="MemberPermission"
-                                    AutomationProperties.Name="{Binding PermissionLabel}" Visibility="{Binding PermissionVisibility}"
-                                    MinHeight="32" MinWidth="0" Padding="9,0" FontSize="13" Margin="0,2,6,0" />
-                            <Button Content="同步分集表" AutomationProperties.AutomationId="MemberCopyPlaylist"
-                                    AutomationProperties.Name="{Binding CopyLabel}"
-                                    AutomationProperties.HelpText="整张替换本机分集表，本地来源和空位会留空。"
-                                    ToolTip="整张替换本机分集表，本地来源和空位会留空。"
-                                    Visibility="{Binding CopyVisibility}" IsEnabled="{Binding CopyEnabled}"
-                                    MinHeight="32" MinWidth="0" Padding="9,0" FontSize="13" Margin="0,2,0,0" />
-                          </WrapPanel>
-                        </StackPanel>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                        <TextBlock Text="{Binding Name}" AutomationProperties.AutomationId="MemberName" FontSize="13"
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" FontWeight="SemiBold"
+                                   VerticalAlignment="Center" Margin="0,0,5,0" />
+                        <TextBlock Grid.Column="1" Text="{Binding Detail}" AutomationProperties.AutomationId="MemberRole"
+                                   Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="{Binding Latency}" AutomationProperties.AutomationId="MemberLatency"
+                                   Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,4,0" VerticalAlignment="Center"
+                                   Visibility="{Binding LatencyVisibility}" ToolTip="客机到房主的往返延迟" />
+                        <Button Grid.Column="3" Content="同步分集表" AutomationProperties.AutomationId="MemberCopyPlaylist"
+                                AutomationProperties.Name="{Binding CopyLabel}"
+                                AutomationProperties.HelpText="整张替换本机分集表，本地来源和空位会留空。"
+                                ToolTip="整张替换本机分集表，本地来源和空位会留空。"
+                                Visibility="{Binding CopyVisibility}" IsEnabled="{Binding CopyEnabled}"
+                                Style="{StaticResource CinemaButton}" MinHeight="29" MinWidth="0" Padding="4,0" FontSize="12" />
+                        <Button Grid.Column="4" Content="⋯" AutomationProperties.AutomationId="MemberMore"
+                                AutomationProperties.Name="{Binding MoreLabel}" ToolTip="更多操作"
+                                Visibility="{Binding PermissionVisibility}" Style="{StaticResource CinemaButton}"
+                                MinHeight="29" MinWidth="26" Padding="3,0" FontSize="16" />
+                        <TextBlock Grid.Row="1" Grid.ColumnSpan="5" Text="{Binding SourceLabel}"
+                                   AutomationProperties.AutomationId="MemberSource" Foreground="#DAE6E2" FontSize="12"
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding SourceLabel}" Margin="0,0,3,0" />
                       </Grid>
                     </Border>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
             </ScrollViewer>
-            <Grid x:Name="EpisodePane" Grid.Row="1" MaxHeight="378" Visibility="Collapsed">
-              <ListBox x:Name="EpisodeList" AutomationProperties.AutomationId="EpisodeList" AutomationProperties.Name="本机分集表"
+            <Grid x:Name="EpisodePane" Grid.Row="1" MaxHeight="418" Visibility="Collapsed">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+              </Grid.RowDefinitions>
+              <UniformGrid Columns="7" Margin="0,0,0,3">
+                <UniformGrid.Resources>
+                  <Style TargetType="Button" BasedOn="{StaticResource CinemaButton}">
+                    <Setter Property="MinWidth" Value="0" />
+                    <Setter Property="Padding" Value="0" />
+                    <Setter Property="MinHeight" Value="38" />
+                    <Setter Property="Background" Value="#232A30" />
+                    <Setter Property="Margin" Value="1,0" />
+                    <Setter Property="ToolTipService.ShowOnDisabled" Value="True" />
+                  </Style>
+                  <Style TargetType="Path">
+                    <Setter Property="Width" Value="20" />
+                    <Setter Property="Height" Value="18" />
+                    <Setter Property="Stretch" Value="Uniform" />
+                    <Setter Property="Stroke" Value="{StaticResource Ink}" />
+                    <Setter Property="StrokeThickness" Value="1.6" />
+                    <Setter Property="StrokeStartLineCap" Value="Round" />
+                    <Setter Property="StrokeEndLineCap" Value="Round" />
+                    <Setter Property="StrokeLineJoin" Value="Round" />
+                  </Style>
+                </UniformGrid.Resources>
+                <Button x:Name="OpenBilibili" AutomationProperties.AutomationId="OpenBilibili" AutomationProperties.Name="添加 B 站视频"
+                        ToolTip="添加 B 站视频">
+                  <Path Data="M4,6 L17,6 Q19,6 19,8 L19,15 Q19,17 17,17 L4,17 Q2,17 2,15 L2,8 Q2,6 4,6 Z M7,2 L10.5,6 14,2 M7,11 L8,11 M13,11 L14,11" />
+                </Button>
+                <Button x:Name="ImportFiles" AutomationProperties.AutomationId="ImportFiles" AutomationProperties.Name="批量选视频"
+                        ToolTip="批量选视频">
+                  <Path Data="M4,2 L14,2 Q16,2 16,4 L16,11 Q16,13 14,13 L4,13 Q2,13 2,11 L2,4 Q2,2 4,2 Z M8,5 L12,7.5 8,10 Z M19,6 L19,14 Q19,16 17,16 L7,16" />
+                </Button>
+                <Button x:Name="OpenPlaylist" AutomationProperties.AutomationId="OpenPlaylist" AutomationProperties.Name="打开分集表"
+                        ToolTip="打开另存的分集表">
+                  <Path Data="M2,15 V5 Q2,3 4,3 H8 L10,5 H17 Q18,5 18,6 V8 M2,15 L5,8 H20 L17,15 Q16.6,16 15.5,16 H3 Q2,16 2,15 Z" />
+                </Button>
+                <Button x:Name="SavePlaylist" AutomationProperties.AutomationId="SavePlaylist" AutomationProperties.Name="另存分集表"
+                        ToolTip="将分集表另存为文件">
+                  <Path Data="M3,2 H15 L18,5 V15 Q18,16 17,16 H3 Q2,16 2,15 V3 Q2,2 3,2 Z M6,2 V7 H14 V2 M5,16 V10 H15 V16 M12,4 V5" />
+                </Button>
+                <Button x:Name="PlaylistHistory" AutomationProperties.AutomationId="PlaylistHistory" AutomationProperties.Name="分集表历史"
+                        ToolTip="恢复最近的分集表">
+                  <Path Data="M3,7 A7.5,7.5 0 1 1 3.5,13 M3,2.5 V7 H7.5 M10,5 V9.5 L13,11.5" />
+                </Button>
+                <Button x:Name="OrderPlaylist" AutomationProperties.AutomationId="OrderPlaylist" AutomationProperties.Name="自动整理"
+                        ToolTip="按作品和集数整理，为缺集留空">
+                  <Path Data="M2,4 H12 M2,9 H10 M2,14 H8 M16,4 V14 M13,11 L16,14 19,11" />
+                </Button>
+                <Button x:Name="ClearPlaylist" AutomationProperties.AutomationId="ClearPlaylist" AutomationProperties.Name="清空分集表"
+                        ToolTip="清空整张表，可从历史恢复">
+                  <Path Data="M2,4 H18 M7,4 V2 H13 V4 M4,4 L5.2,15 Q5.4,16 6.5,16 H13.5 Q14.6,16 14.8,15 L16,4 M8,7 V13 M12,7 V13" />
+                </Button>
+              </UniformGrid>
+              <ListBox x:Name="EpisodeList" Grid.Row="1" AutomationProperties.AutomationId="EpisodeList" AutomationProperties.Name="本机分集表"
                        MinHeight="52" SelectionMode="Multiple"
                        VirtualizingPanel.VirtualizationMode="Recycling" VirtualizingPanel.ScrollUnit="Pixel"
                        ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="#101418" BorderBrush="{StaticResource Line}"
@@ -594,7 +780,7 @@
                 </ListBox.ItemContainerStyle>
                 <ListBox.ItemTemplate>
                   <DataTemplate>
-                    <Grid ToolTip="{Binding FileName}">
+                    <Grid ToolTip="{Binding Tooltip}">
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
@@ -624,13 +810,16 @@
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
-              <Canvas x:Name="EpisodeGestureOverlay" IsHitTestVisible="False" ClipToBounds="True">
+              <Canvas x:Name="EpisodeGestureOverlay" Grid.Row="1" IsHitTestVisible="False" ClipToBounds="True">
                 <Border x:Name="EpisodeSelectionBox" Background="#339CEAD1" BorderBrush="{StaticResource CinemaAccent}"
                         BorderThickness="1" Visibility="Collapsed" />
+                <Canvas x:Name="EpisodeDragGhost" Opacity="0.82" Visibility="Collapsed" />
                 <Border x:Name="EpisodeInsertionMarker" Background="{StaticResource CinemaAccent}"
                         Height="2" Visibility="Collapsed" />
               </Canvas>
             </Grid>
+            <TextBlock x:Name="EpisodeNotice" Grid.Row="2" Margin="0,5,0,0" Visibility="Collapsed" FontSize="13"
+                       TextWrapping="Wrap" AutomationProperties.AutomationId="EpisodeNotice" />
             <StackPanel x:Name="RoomDetails" Grid.Row="2" Margin="0,10,0,0" Visibility="Collapsed">
               <TextBlock x:Name="RoomState" AutomationProperties.AutomationId="RoomState" Foreground="#A5D6C1"
                          FontSize="13" Margin="2,0,0,5" />
@@ -639,7 +828,7 @@
               <UniformGrid Columns="2" Margin="0,7,0,0">
                 <Button x:Name="CopyAddress" AutomationProperties.AutomationId="CopyAddress" Content="复制地址" Margin="0,0,3,0"
                         MinWidth="0" Padding="0" FontSize="13" />
-                <Button x:Name="ExitRoom" AutomationProperties.AutomationId="ExitRoom" Content="结束房间" Margin="3,0,0,0"
+                <Button x:Name="ExitRoom" AutomationProperties.AutomationId="ExitRoom" Content="解散房间" Margin="3,0,0,0"
                         MinWidth="0" Padding="0" FontSize="13" Foreground="#F2C4BE" />
               </UniformGrid>
             </StackPanel>
@@ -648,5 +837,6 @@
           </Grid>
         </Border>
     </Grid>
+  </Grid>
   </Grid>
 </Window>

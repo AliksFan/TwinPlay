@@ -8,29 +8,43 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Shell;
+using System.Windows.Threading;
 
 namespace TwinPlay
 {
     internal sealed class PlayerWindowChrome
     {
+        private const int CornerPreferenceAttribute = 33;
+        private const int BorderColorAttribute = 34;
+        private const int DoNotRound = 1;
+        private const int Round = 2;
         private static readonly Thickness ResizeBorder = new Thickness(7);
         private static readonly Geometry MaximizeIcon = Geometry.Parse("M2,2 H12 V12 H2 Z");
         private static readonly Geometry RestoreIcon = Geometry.Parse("M4,4 V1 H13 V10 H10 M1,4 H10 V13 H1 Z");
         private readonly Window window;
-        private readonly Grid videoArea;
         private readonly Grid overlaySurface;
         private readonly StackPanel commands;
         private readonly Button maximize;
         private readonly Path maximizeIcon;
+        private readonly Border resizeInput;
         private readonly WindowChrome frame;
+        private readonly bool supportsNativeCorners = Environment.OSVersion.Version.Build >= 22000;
+        private IntPtr handle;
+        private bool regionResetPending;
+        private bool clickThrough;
         private Point? dragStart;
         private WindowState beforeFullscreen;
 
-        public PlayerWindowChrome(Window window, Grid videoArea, Grid overlaySurface)
+        public PlayerWindowChrome(Window window, Window overlay, Grid overlaySurface)
         {
             this.window = window;
-            this.videoArea = videoArea;
             this.overlaySurface = overlaySurface;
+            resizeInput = new Border
+            {
+                BorderBrush = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), BorderThickness = ResizeBorder,
+                IsHitTestVisible = false, Visibility = Visibility.Collapsed
+            };
+            overlaySurface.Children.Insert(0, resizeInput);
             commands = (StackPanel)window.FindName("WindowCommands");
             maximize = (Button)window.FindName("MaximizeWindow");
             maximizeIcon = (Path)window.FindName("MaximizeWindowIcon");
@@ -42,8 +56,20 @@ namespace TwinPlay
             WindowChrome.SetWindowChrome(window, frame);
             window.SourceInitialized += delegate
             {
-                var source = HwndSource.FromHwnd(new WindowInteropHelper(window).Handle);
+                handle = new WindowInteropHelper(window).Handle;
+                var source = HwndSource.FromHwnd(handle);
                 source.AddHook(WindowMessage);
+                if (supportsNativeCorners)
+                {
+                    int noOutline = unchecked((int)0xfffffffe); // DWMWA_COLOR_NONE
+                    DwmSetWindowAttribute(handle, BorderColorAttribute, ref noOutline, sizeof(int));
+                }
+                UpdateFrame();
+            };
+            overlay.SourceInitialized += delegate
+            {
+                var source = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle);
+                source.AddHook(OverlayWindowMessage);
             };
             ((Button)window.FindName("MinimizeWindow")).Click += delegate { SystemCommands.MinimizeWindow(window); };
             maximize.Click += delegate
@@ -62,6 +88,13 @@ namespace TwinPlay
         }
 
         public bool Fullscreen { get; private set; }
+        public event Action CaptionDragStarted;
+
+        public void SetOverlayClickThrough(bool enabled)
+        {
+            clickThrough = enabled;
+            UpdateResizeInput();
+        }
 
         public void SetFullscreen(bool enable)
         {
@@ -104,6 +137,8 @@ namespace TwinPlay
                 return;
             var screen = overlaySurface.PointToScreen(position);
             int coordinates = unchecked((ushort)(int)screen.X | (ushort)(int)screen.Y << 16);
+            if (CaptionDragStarted != null)
+                CaptionDragStarted();
             // The shell owns the move loop, including restore-by-drag and Aero Snap.
             SendMessage(new WindowInteropHelper(window).Handle, 0x00A1, new IntPtr(2), new IntPtr(coordinates));
             args.Handled = true;
@@ -120,8 +155,13 @@ namespace TwinPlay
         private void UpdateFrame()
         {
             bool maximized = window.WindowState == WindowState.Maximized;
-            // Windows must receive edge input before either native video presenter or the overlay.
-            videoArea.Margin = !Fullscreen && !maximized ? ResizeBorder : new Thickness(0);
+            if (supportsNativeCorners && handle != IntPtr.Zero)
+            {
+                int preference = Fullscreen || maximized ? DoNotRound : Round;
+                DwmSetWindowAttribute(handle, CornerPreferenceAttribute, ref preference, sizeof(int));
+                ReleaseWindowRegion();
+            }
+            UpdateResizeInput();
             commands.Visibility = Fullscreen ? Visibility.Collapsed : Visibility.Visible;
             maximizeIcon.Data = maximized ? RestoreIcon : MaximizeIcon;
             string label = maximized ? "还原窗口" : "最大化窗口";
@@ -129,8 +169,38 @@ namespace TwinPlay
             maximize.ToolTip = label;
         }
 
+        private void UpdateResizeInput()
+        {
+            // Keep just the resize edge hit-testable when the official page handles the interior input.
+            resizeInput.Visibility = clickThrough && !Fullscreen && window.WindowState == WindowState.Normal
+                ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private IntPtr OverlayWindowMessage(IntPtr overlay, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (Fullscreen || window.WindowState != WindowState.Normal || handle == IntPtr.Zero)
+                return IntPtr.Zero;
+            if (message == 0x00A1 && wParam.ToInt32() >= 10 && wParam.ToInt32() <= 17) // WM_NCLBUTTONDOWN
+            {
+                // The overlay owns the hit point, while the shell sizes the actual player window.
+                handled = true;
+                return SendMessage(handle, 0x00A1, wParam, lParam);
+            }
+            if (message != 0x0084) // WM_NCHITTEST
+                return IntPtr.Zero;
+            var hit = SendMessage(handle, 0x0084, wParam, lParam);
+            if (hit.ToInt32() >= 10 && hit.ToInt32() <= 17) // HTLEFT through HTBOTTOMRIGHT
+            {
+                handled = true;
+                return hit;
+            }
+            return IntPtr.Zero;
+        }
+
         private IntPtr WindowMessage(IntPtr handle, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            if (message == 0x0047) // WM_WINDOWPOSCHANGED
+                ReleaseWindowRegion();
             if (message != 0x0024 || Fullscreen) // WM_GETMINMAXINFO
                 return IntPtr.Zero;
             var monitor = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
@@ -152,6 +222,21 @@ namespace TwinPlay
             Marshal.StructureToPtr(limits, lParam, false);
             handled = true;
             return IntPtr.Zero;
+        }
+
+        private void ReleaseWindowRegion()
+        {
+            if (!supportsNativeCorners || Fullscreen || window.WindowState != WindowState.Normal || regionResetPending)
+                return;
+            regionResetPending = true;
+            // WPF installs a rectangular region on move or resize. Clear it after that message so DWM can round the window.
+            window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                regionResetPending = false;
+                NativeRect bounds;
+                if (!Fullscreen && window.WindowState == WindowState.Normal && GetWindowRgnBox(handle, out bounds) != 0)
+                    SetWindowRgn(handle, IntPtr.Zero, true);
+            }));
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -176,6 +261,15 @@ namespace TwinPlay
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowRgnBox(IntPtr window, out NativeRect bounds);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr window, IntPtr region, [MarshalAs(UnmanagedType.Bool)] bool redraw);
 
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);

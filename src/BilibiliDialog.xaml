@@ -27,14 +27,10 @@
       <Grid x:Name="PreviewSurface" />
     </Border>
     <DockPanel Grid.Row="3" Margin="0,10,0,4">
-      <Button x:Name="PreviewSettings" DockPanel.Dock="Right" Content="B 站清晰度" Margin="8,0,0,0"
-              AutomationProperties.AutomationId="PreviewSettings" IsEnabled="False" />
       <ComboBox x:Name="BiliParts" AutomationProperties.AutomationId="BiliParts" AutomationProperties.Name="视频分集"
                 IsEnabled="False" VerticalContentAlignment="Center" MaxDropDownHeight="280" />
     </DockPanel>
     <DockPanel Grid.Row="4" Margin="0,6,0,0">
-      <Button x:Name="UseBiliPart" DockPanel.Dock="Right" Margin="6,0,0,0" IsEnabled="False"
-              AutomationProperties.AutomationId="UseBiliPart" />
       <Button x:Name="AddBiliAll" DockPanel.Dock="Right" Content="加入全部 P" Margin="6,0,0,0"
               AutomationProperties.AutomationId="AddBiliAll" IsEnabled="False" />
       <Button x:Name="AddBiliCurrent" DockPanel.Dock="Right" Content="加入当前 P" Margin="6,0,0,0"

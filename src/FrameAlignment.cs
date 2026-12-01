@@ -112,22 +112,21 @@ namespace TwinPlay
                 feedback(reason, true);
                 return;
             }
-            double clicked = PlaybackState.Now;
             var media = player.GetAlignmentMedia();
             if (media == null)
             {
                 feedback("请先打开本机当前集的视频。", true);
                 return;
             }
-            var state = player.AlignmentState;
-            var request = new AlignmentRequest(Guid.NewGuid(), hostSource, state.PositionAt(clicked));
+            var request = new AlignmentRequest(Guid.NewGuid(), hostSource);
             var dialog = new AlignmentDialog(owner, media, request, Apply, Closed);
             active = dialog;
             RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
-                "GUEST_ALIGNMENT_OPEN id={0:N} slot={1} center={2:F3} previous={3:F3} playing={4}",
-                request.Id, request.Source.Slot, request.Center, media.Offset, state.Playing));
-            send(request);
+                "GUEST_ALIGNMENT_OPEN id={0:N} slot={1} previous={2:F3} playing={3}",
+                request.Id, request.Source.Slot, media.Offset, player.AlignmentState.Playing));
             dialog.Show();
+            if (active == dialog)
+                send(request);
         }
 
         private void Apply(AlignmentDialog dialog, double offset)

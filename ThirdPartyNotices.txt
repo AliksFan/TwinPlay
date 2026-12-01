@@ -12,10 +12,15 @@ Copyright (c) Microsoft Corporation.
 License: MIT; see Microsoft-MIT.txt.
 Upstream: https://github.com/dotnet/maintenance-packages
 
-The TwinPlay archive contains managed dependencies. Obtain the VLC 3 x64
-native runtime separately from VideoLAN, whose distribution provides its
-own licensing and corresponding source.
-https://www.videolan.org/vlc/
+VLC media player 3.0.24 (Windows x64 native runtime)
+Authors: VideoLAN and contributors.
+The TwinPlay preview.29 portable ZIP includes the unmodified VLC native
+runtime files in libvlc/win-x64. See libvlc/win-x64/COPYING.txt for the
+GNU General Public License included with the VideoLAN distribution.
+Individual components and plugins are subject to their upstream terms.
+VideoLAN distribution: https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.7z
+Corresponding VLC source: https://download.videolan.org/pub/videolan/vlc/3.0.24/vlc-3.0.24.tar.xz
+Third-party build recipes and source references: https://code.videolan.org/videolan/vlc/-/tree/3.0.24/contrib
 
 Microsoft Edge WebView2 SDK 1.0.4258.31
 Copyright (c) Microsoft Corporation.

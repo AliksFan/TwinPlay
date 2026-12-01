@@ -5,6 +5,7 @@
         !/^\/video\/BV[A-Za-z0-9]{10}\/?$/.test(location.pathname) && !bangumiPath.test(location.pathname)) return;
 
     let settings = false;
+    let roomWatch = false;
     const style = document.createElement('style');
     style.textContent = [
         'html[data-twinplay-watch], html[data-twinplay-watch] body {overflow:hidden!important;background:#08090a!important}',
@@ -12,6 +13,8 @@
         'html[data-twinplay-watch] #bilibili-player {visibility:visible!important;position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;margin:0!important;z-index:2147483647!important;pointer-events:none!important}',
         'html[data-twinplay-watch] #bilibili-player :is(.bpx-player-container,.bpx-player-primary-area,.bpx-player-video-area,.bpx-player-video-wrap) {position:absolute!important;inset:0!important;width:100%!important;height:100%!important}',
         'html[data-twinplay-watch] #bilibili-player video {width:100%!important;height:100%!important;object-fit:contain!important}',
+        'html[data-twinplay-room-watch] #bilibili-player {overflow:hidden!important}',
+        'html[data-twinplay-room-watch] #bilibili-player video {position:absolute!important;inset:0!important;margin:0!important;max-width:none!important;max-height:none!important;object-fit:cover!important;object-position:center!important}',
         'html[data-twinplay-watch] #bilibili-player :is(.bpx-player-control-wrap,.bpx-player-sending-area,.bpx-player-top-wrap,.bpx-player-ending-wrap,.bpx-player-context-area,.bpx-player-state-play,.bpx-player-toast-auto,.bpx-player-dialog-area) {display:none!important}',
         'html[data-twinplay-watch][data-twinplay-danmaku-measure] #bilibili-player :is(.bpx-player-sending-area,.bpx-player-dm-setting-wrap) {display:block!important;visibility:hidden!important}',
         'html[data-twinplay-danmaku-advanced] #bilibili-player .bpx-player-dm-setting-wrap {display:block!important}'
@@ -20,6 +23,7 @@
         const html = document.documentElement;
         if (!html) return;
         html.toggleAttribute('data-twinplay-watch', !settings);
+        html.toggleAttribute('data-twinplay-room-watch', roomWatch && !settings);
         if (!settings) html.removeAttribute('data-twinplay-danmaku-advanced');
         if (!style.isConnected) html.append(style);
     }
@@ -28,12 +32,16 @@
     const alignment = typeof alignmentOnly !== 'undefined' && alignmentOnly;
     const post = message => window.chrome?.webview?.postMessage(message);
     let officialControlEvent = false;
-    let lastPointer = -Infinity;
-    window.addEventListener('pointermove', () => {
-        if (!settings && !alignment && performance.now() - lastPointer > 100) {
-            lastPointer = performance.now();
+    let lastScreenX, lastScreenY;
+    function updatePointer(event) {
+        const moved = event.screenX !== lastScreenX || event.screenY !== lastScreenY;
+        lastScreenX = event.screenX;
+        lastScreenY = event.screenY;
+        return moved;
+    }
+    window.addEventListener('pointermove', event => {
+        if (roomWatch && !settings && event.isTrusted && updatePointer(event))
             post('pointerMove');
-        }
     }, true);
     for (const type of ['keydown', 'keyup', 'keypress', 'pointerdown', 'click', 'dblclick', 'contextmenu']) {
         window.addEventListener(type, event => {
@@ -46,7 +54,12 @@
                     Escape: 'fullscreenExit', o: 'skipIntro', O: 'skipIntro' }[event.key];
                 if (action) post(action);
             }
-            if (!alignment && type === 'dblclick') post('fullscreenToggle');
+            if (roomWatch && event.isTrusted && event.button === 0) {
+                if (type === 'click') {
+                    updatePointer(event);
+                    if (event.detail === 1) post('videoClick');
+                } else if (type === 'dblclick') post('fullscreenToggle');
+            }
             event.preventDefault();
             event.stopImmediatePropagation();
         }, true);
@@ -145,36 +158,45 @@
         return { player, root, video };
     }
 
-    if (typeof alignmentOnly !== 'undefined' && alignmentOnly) {
-        const encrypted = new WeakSet();
-        window.addEventListener('encrypted', event => encrypted.add(event.target), true);
+    const encrypted = new WeakSet();
+    window.addEventListener('encrypted', event => encrypted.add(event.target), true);
+
+    function videoJpeg(video, command) {
+        const scale = Math.min(1, command.maxDimension / Math.max(video.videoWidth, video.videoHeight));
+        const canvas = document.createElement('canvas');
+        const prefix = 'data:image/jpeg;base64,';
+        try {
+            for (const size of [1, 0.7, 0.5]) {
+                canvas.width = Math.max(1, Math.round(video.videoWidth * scale * size));
+                canvas.height = Math.max(1, Math.round(video.videoHeight * scale * size));
+                canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+                for (const quality of [0.78, 0.60, 0.40, 0.22]) {
+                    const url = canvas.toDataURL('image/jpeg', quality);
+                    if (url.startsWith(prefix) && url.length - prefix.length <= command.maxBase64)
+                        return { jpeg: url.slice(prefix.length) };
+                }
+            }
+        } catch (error) {
+            if (error.name === 'SecurityError') return { status: 'protected' };
+        }
+        return { status: 'unsupported' };
+    }
+
+    function frameContext(command, result) {
+        return command.episodeId || command.seasonId ? bangumiPlayer(command, result) : submissionPlayer(command, result);
+    }
+
+    if (alignment) {
         window.addEventListener('play', event => {
             if (event.target instanceof HTMLMediaElement) event.target.pause();
         }, true);
         let seek;
         Object.defineProperty(window, '__twinPlayAlignment', { value: command => {
-            let video;
-            if (command.episodeId) {
-                const result = {};
-                video = bangumiPlayer(command, result)?.video;
-                if (result.mismatch) return { status: 'source' };
-                if (result.access) return { status: 'access' };
-                if (!video) return null;
-            } else {
-                if (!matchesVideo(command)) return { status: 'source' };
-                const state = window.__INITIAL_STATE__;
-                const pages = state?.videoData?.pages;
-                if (!Array.isArray(pages)) return null;
-                const cid = cidText(pages.find(page => page.page === command.part)?.cid);
-                if (!cid || state.videoData.bvid !== command.bvid || cidText(state.cid) !== cid ||
-                    command.cid && command.cid !== cid) return { status: 'source' };
-                const player = window.player;
-                video = player?.mediaElement?.();
-                const identity = player?.__getUserParams?.()?.input;
-                if (!(video instanceof HTMLVideoElement) || !document.getElementById('bilibili-player')?.contains(video) ||
-                    identity?.bvid !== command.bvid || cidText(identity.cid) !== cid ||
-                    (identity.p != null && Number(identity.p) !== command.part)) return null;
-            }
+            const identity = {};
+            const video = frameContext(command, identity)?.video;
+            if (identity.mismatch || identity.missingPart || identity.invalidIdentity) return { status: 'source' };
+            if (identity.access) return { status: 'access' };
+            if (!video) return null;
             if (video.mediaKeys || encrypted.has(video)) return { status: 'protected' };
             if (video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return { status: 'unsupported' };
             if (!video.paused) video.pause();
@@ -185,59 +207,47 @@
             const target = command.position;
             if (target < 0 || target >= duration) return { ...result, status: 'boundary' };
             const atTarget = () => Math.abs(video.currentTime - target) <= 0.015;
+            const ready = () => !video.seeking && video.readyState >= 2 && video.videoWidth && video.videoHeight;
+            if (seek && command.serial < seek.serial) return result;
             if (!seek || seek.serial !== command.serial || seek.video !== video ||
                 (!atTarget() && performance.now() - seek.issued >= 350)) {
                 if (video.seeking || !video.videoWidth || !video.videoHeight) return result;
                 if (seek?.callback != null) seek.video.cancelVideoFrameCallback(seek.callback);
                 seek?.events.abort();
-                seek = { serial: command.serial, video, issued: performance.now(), events: new AbortController(), fresh: false };
-                if (Math.abs(video.currentTime - target) <= 0.001 && video.readyState >= 2) {
-                    seek.fresh = true;
+                const attempt = seek = { serial: command.serial, video, issued: performance.now(), events: new AbortController() };
+                const save = position => {
+                    attempt.sample = { ...videoJpeg(video, command), position };
+                };
+                if (Math.abs(video.currentTime - target) <= 0.001 && ready()) {
+                    save(video.currentTime);
                 } else {
-                    const attempt = seek;
-                    // A paused seek can decode without submitting a new compositor frame.
+                    // The seeked event follows decoding the frame that contains the new media time.
                     video.addEventListener('seeked', () => {
-                        if (seek === attempt && atTarget()) attempt.fresh = true;
+                        if (seek === attempt && ready() && atTarget() && !attempt.sample)
+                            save(video.currentTime);
                     }, { once: true, signal: attempt.events.signal });
                     const waitForFrame = () => {
                         attempt.callback = video.requestVideoFrameCallback((_, frame) => {
                             attempt.callback = null;
                             if (seek !== attempt) return;
-                            if (Math.abs(frame.mediaTime - target) <= 0.12) attempt.fresh = true;
-                            else waitForFrame();
+                            if (ready() && atTarget() && Math.abs(frame.mediaTime - target) <= 0.12) {
+                                // If the compositor skipped past the requested time, report the actual frame time.
+                                save(frame.mediaTime > target + 0.003 ? frame.mediaTime : video.currentTime);
+                            } else if (!attempt.sample) waitForFrame();
                         });
                     };
                     if (typeof video.requestVideoFrameCallback === 'function') waitForFrame();
                     video.currentTime = target;
                 }
             }
-            if (!seek.fresh || video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight ||
-                !atTarget()) return result;
-
-            const scale = Math.min(1, command.maxDimension / Math.max(video.videoWidth, video.videoHeight));
-            const canvas = document.createElement('canvas');
-            const prefix = 'data:image/jpeg;base64,';
-            try {
-                for (const size of [1, 0.7, 0.5]) {
-                    canvas.width = Math.max(1, Math.round(video.videoWidth * scale * size));
-                    canvas.height = Math.max(1, Math.round(video.videoHeight * scale * size));
-                    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-                    for (const quality of [0.78, 0.60, 0.40, 0.22]) {
-                        const url = canvas.toDataURL('image/jpeg', quality);
-                        if (url.startsWith(prefix) && url.length - prefix.length <= command.maxBase64)
-                            return { ...result, jpeg: url.slice(prefix.length), position: video.currentTime };
-                    }
-                }
-            } catch (error) {
-                return error.name === 'SecurityError' ? { ...result, status: 'protected' } : result;
-            }
-            return { ...result, status: 'unsupported' };
+            return seek.sample && ready() && atTarget() ? { ...result, ...seek.sample } : result;
         } });
         return;
     }
 
     let boundVideo, boundCid, serial, lastSeek = -Infinity, playingNearEnd = false, endSerial = null;
     let pendingPlay, lastPlaybackTime = 0;
+    let qualityRequest = 0, qualityDispatch;
     window.addEventListener('ended', event => {
         const video = event.target;
         if (video === boundVideo && playingNearEnd && !video.seeking &&
@@ -456,8 +466,88 @@
         } finally { officialControlEvent = false; }
     } });
 
+    function renderedQuality(rows, id, video, bangumi) {
+        const row = rows.find(option => option.id > 0 && option.id === id);
+        if (!row || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight)
+            return undefined;
+        const playInfo = bangumi ? window.__playinfo__?.result?.video_info : window.__playinfo__?.data;
+        const streams = playInfo?.dash?.video;
+        // The quality engine can announce the new tier while old frames are still buffered.
+        if (Array.isArray(streams)) {
+            const rendered = new Set(streams.filter(stream => stream?.width === video.videoWidth &&
+                stream.height === video.videoHeight).map(stream => stream.id));
+            if (rendered.has(id)) return id;
+            if (rendered.size === 1) {
+                const frameId = rendered.values().next().value;
+                if (rows.some(option => option.id === frameId)) return frameId;
+            }
+            if (streams.some(stream => stream?.id === id && stream.width > 0 && stream.height > 0))
+                return undefined;
+        }
+        // Some pages discard their initial stream catalog. Reject an unambiguous old
+        // raster in that case, while allowing portrait and nonstandard aspect ratios.
+        const nominal = option => Number(option.label.match(/^(\d{3,4})P\b/i)?.[1]) || 0;
+        const shortSide = Math.min(video.videoWidth, video.videoHeight);
+        const longSide = Math.max(video.videoWidth, video.videoHeight);
+        const expected = nominal(row);
+        if (expected && shortSide !== expected && Math.abs(longSide - expected * 16 / 9) > 3 &&
+            rows.some(option => nominal(option) === shortSide && Math.abs(longSide - shortSide * 16 / 9) <= 3))
+            return undefined;
+        return id;
+    }
+
+    function qualityState(context, command, result) {
+        const { player, root, video } = context;
+        const menu = root.querySelector('.bpx-player-ctrl-quality .bpx-player-ctrl-quality-menu');
+        const rows = Array.from(menu?.querySelectorAll('.bpx-player-ctrl-quality-menu-item[data-value]') ?? [])
+            .slice(0, 24).flatMap(node => {
+                if (!/^(0|[1-9][0-9]{0,3})$/.test(node.dataset.value)) return [];
+                const id = Number(node.dataset.value);
+                const label = id === 0 ? '自动' : node.querySelector('.bpx-player-ctrl-quality-text')?.textContent?.trim();
+                const badge = node.querySelector('.bpx-player-ctrl-quality-badge');
+                return label ? [{ node, id, label: label.slice(0, 60), badge: badge?.textContent?.trim().slice(0, 20),
+                    login: badge?.classList.contains('bpx-player-ctrl-quality-badge-needlogin') === true,
+                    disabled: node.matches('[aria-disabled="true"],.bpx-state-disabled') }] : [];
+            });
+        if (!rows.length) return false;
+
+        let official;
+        try { official = player.getQuality?.(); } catch (_) { return false; }
+        const active = rows.find(row => row.node.classList.contains('bpx-state-active'));
+        const selected = active?.id === official?.nowQ ? active?.id : undefined;
+        const actual = renderedQuality(rows, official?.realQ, video, !!command.episodeId);
+        result.quality = { options: rows.map(({ node, ...option }) => option), selected, actual };
+        if (!command.qualityRequest) return false;
+        if (command.qualityRequest === qualityRequest) {
+            result.qualityDispatch = qualityDispatch;
+            return false;
+        }
+
+        qualityRequest = command.qualityRequest;
+        const row = rows.find(option => option.id === command.quality);
+        if (!row || row.disabled || row.login || video.error) {
+            result.qualityDispatch = qualityDispatch = 'unavailable';
+            return false;
+        }
+        if (selected === row.id && (row.id === 0 || actual === row.id)) {
+            result.qualityDispatch = qualityDispatch = 'already';
+            return false;
+        }
+
+        // Click the official row and let Bilibili enforce its own access and quality rules.
+        officialControlEvent = true;
+        try { row.node.click(); }
+        catch (_) {
+            result.qualityDispatch = qualityDispatch = 'unavailable';
+            return false;
+        } finally { officialControlEvent = false; }
+        result.qualityDispatch = qualityDispatch = 'requested';
+        return true;
+    }
+
     Object.defineProperty(window, '__twinPlayStep', { value: command => {
         settings = command.settings;
+        roomWatch = !!command.roomWatch;
         layout();
         const result = {};
         const context = command.episodeId || command.seasonId ? bangumiPlayer(command, result) : submissionPlayer(command, result);
@@ -477,6 +567,14 @@
             lastSeek = -Infinity;
             playingNearEnd = false;
             lastPlaybackTime = video.currentTime;
+        }
+        if (command.roomWatch && !settings && qualityState(context, command, result)) {
+            // The official player may replace the video or reset its clock asynchronously.
+            // Leave the room command in place and let the next sample reapply it locally.
+            lastSeek = -Infinity;
+            playingNearEnd = false;
+            if (!command.play) video.pause();
+            return result;
         }
 
         if (player.getAutoplay?.() === true) player.setAutoplay?.(false);
@@ -564,27 +662,12 @@
 
     Object.defineProperty(window, '__twinPlayFrame', { value: command => {
         const video = boundVideo;
-        if (settings || serial !== command.serial || boundCid !== command.cid ||
-            (command.episodeId ? bangumiPlayer(command, {}) : submissionPlayer(command, {}))?.video !== video)
+        if (!video || settings || serial !== command.serial || boundCid !== command.cid ||
+            frameContext(command, {})?.video !== video)
             return null;
-        if (video.mediaKeys) return { unavailable: true };
-        if (!video.paused || video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight ||
-            Math.abs(video.currentTime - command.position) > 0.20) return null;
-        try {
-            const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-            canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-            for (const quality of [0.78, 0.60, 0.40, 0.22]) {
-                const url = canvas.toDataURL('image/jpeg', quality);
-                const prefix = 'data:image/jpeg;base64,';
-                if (url.startsWith(prefix) && url.length - prefix.length <= 65536)
-                    return { jpeg: url.slice(prefix.length), position: video.currentTime };
-            }
-        } catch (_) {
-            return { unavailable: true };
-        }
-        return { unavailable: true };
+        if (video.mediaKeys || encrypted.has(video)) return { status: 'protected' };
+        if (video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight)
+            return null;
+        return { position: video.currentTime, ...videoJpeg(video, command) };
     } });
 })();

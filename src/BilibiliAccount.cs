@@ -50,16 +50,24 @@ namespace TwinPlay
             BilibiliLoginWindow.AccountPageClosed += OnAccountPageClosed;
         }
 
-        public static void Initialize(Window owner, Button button, Action<bool> openOfficial, Func<Action> capturePlayerRefresh)
+        public static void Initialize(Window owner, Button button, TextBlock value, Action<bool> openOfficial,
+            Func<Action> capturePlayerRefresh, Action<BilibiliAccountStatus, Action, bool> showIdentity)
         {
             current = new BilibiliAccount(owner, capturePlayerRefresh);
-            Attach(owner, button, openOfficial);
+            Attach(owner, button, openOfficial, value, showIdentity);
         }
 
-        public static void Attach(Window window, Button button, Action<bool> openOfficial)
+        public static void Attach(Window window, Button button, Action<bool> openOfficial,
+            TextBlock value = null, Action<BilibiliAccountStatus, Action, bool> showIdentity = null)
         {
             var account = current;
-            Action update = delegate { account.UpdateButton(button); };
+            Action manage = () => openOfficial(true);
+            Action update = delegate
+            {
+                account.UpdateButton(button, value);
+                if (showIdentity != null)
+                    showIdentity(account.SignedInIdentity, manage, false);
+            };
             account.Changed += update;
             window.Closed += delegate
             {
@@ -79,17 +87,35 @@ namespace TwinPlay
                 else if (button.ContextMenu != null)
                     button.ContextMenu.IsOpen = false;
             };
-            button.Click += delegate { account.OpenEntry(button, openOfficial); };
+            button.Click += delegate
+            {
+                var identity = account.SignedInIdentity;
+                if (showIdentity == null || identity == null)
+                    account.OpenEntry(button, openOfficial);
+                else
+                {
+                    showIdentity(identity, manage, true);
+                    account.Refresh(false);
+                }
+            };
             update();
         }
 
-        private void UpdateButton(Button button)
+        private BilibiliAccountStatus SignedInIdentity
         {
-            var identity = status != null && status.Outcome == "signed-in" ? status : null;
-            button.Content = identity == null ? (object)SignedOutLabel : new TextBlock
-            {
-                Text = identity.Nickname, MaxWidth = 158, TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            get { return status != null && status.Outcome == "signed-in" ? status : null; }
+        }
+
+        private void UpdateButton(Button button, TextBlock value)
+        {
+            var identity = SignedInIdentity;
+            if (value != null)
+                value.Text = identity == null ? SignedOutLabel : identity.Nickname;
+            else
+                button.Content = identity == null ? (object)SignedOutLabel : new TextBlock
+                {
+                    Text = identity.Nickname, MaxWidth = 158, TextTrimming = TextTrimming.CharacterEllipsis
+                };
             AutomationProperties.SetName(button, identity == null ? SignedOutLabel : identity.Nickname);
             button.ToolTip = identity != null ? "查看 B 站账号 UID" :
                 status == null ? "正在确认 B 站登录状态，也可打开官方登录页面" :
@@ -215,8 +241,8 @@ namespace TwinPlay
             } catch (_) { return null; }
         })()";
         private readonly Panel mount;
-        private readonly Canvas surface = new Canvas { Opacity = 0, IsHitTestVisible = false };
-        private WebView2CompositionControl view;
+        private readonly Canvas surface = new Canvas { Visibility = Visibility.Hidden, IsHitTestVisible = false };
+        private WebView2 view;
         private bool disposed;
 
         public BilibiliAccountProbe(Panel mount)
@@ -231,7 +257,9 @@ namespace TwinPlay
             {
                 if (view == null)
                 {
-                    view = new WebView2CompositionControl { Width = 4, Height = 4, Focusable = false };
+                    // Current runtimes can reject a native playback controller when a
+                    // composition controller is the first view on the shared profile.
+                    view = new WebView2 { Width = 4, Height = 4, Focusable = false };
                     surface.Children.Add(view);
                     mount.Children.Add(surface);
                 }
@@ -248,7 +276,7 @@ namespace TwinPlay
             return new BilibiliAccountStatus { Outcome = "unavailable" };
         }
 
-        private async Task<BilibiliAccountStatus> ReadFromViewAsync(WebView2CompositionControl requested)
+        private async Task<BilibiliAccountStatus> ReadFromViewAsync(WebView2 requested)
         {
             if (requested.CoreWebView2 == null)
             {

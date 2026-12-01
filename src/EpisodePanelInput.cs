@@ -15,6 +15,7 @@ namespace TwinPlay
         private Canvas gestureOverlay;
         private Border selectionBox;
         private Border insertionMarker;
+        private Canvas dragGhost;
         private ContextMenu episodeMenu;
         private MenuItem moveUp;
         private MenuItem moveDown;
@@ -44,6 +45,7 @@ namespace TwinPlay
             gestureOverlay = Find<Canvas>("EpisodeGestureOverlay");
             selectionBox = Find<Border>("EpisodeSelectionBox");
             insertionMarker = Find<Border>("EpisodeInsertionMarker");
+            dragGhost = Find<Canvas>("EpisodeDragGhost");
 
             episodeMenu = new ContextMenu
             {
@@ -61,7 +63,7 @@ namespace TwinPlay
             AutomationProperties.SetAutomationId(replaceEpisode, "ReplaceEpisode");
             replaceEpisode.Items.Add(EpisodeCommand("ReplaceEpisodeLocal", "本地视频", selected => ChooseVideos(selected[0] + 1)));
             replaceEpisode.Items.Add(EpisodeCommand("ReplaceEpisodeBilibili", "B 站视频",
-                selected => ChooseBilibili(selected[0] + 1, replaceOnly: true)));
+                selected => ChooseBilibili(selected[0] + 1, BilibiliTarget.SelectedSlot)));
             switchEpisode = EpisodeCommand("SwitchEpisode", "", SwitchSelected);
             foreach (var item in new[] { moveUp, moveDown, clearEpisodes, insertGap, replaceEpisode, switchEpisode })
                 episodeMenu.Items.Add(item);
@@ -249,6 +251,7 @@ namespace TwinPlay
                     // A drag that starts on a previously unselected row always moves that row alone.
                     SelectIndices(gesture.InitialSelection.Contains(gesture.Index) ?
                         gesture.InitialSelection : new[] { gesture.Index });
+                    BuildDragGhost();
                     scrollDrag.Start();
                 }
             }
@@ -256,7 +259,54 @@ namespace TwinPlay
             if (gesture.Button == MouseButton.Right)
                 UpdateSelectionBox(point);
             else
+            {
+                PositionDragGhost(point);
                 UpdateInsertionMarker(point);
+            }
+        }
+
+        private void BuildDragGhost()
+        {
+            const int offset = 9;
+            const int height = 29;
+            var indices = new[] { gesture.Index }.Concat(SelectedIndices().Where(index => index != gesture.Index))
+                .Take(3).ToArray();
+            double width = Math.Max(12, Math.Min(218, viewport.ActualWidth - offset * (indices.Length - 1)));
+            for (int layer = indices.Length - 1; layer >= 0; layer--)
+            {
+                var source = SourceAt(indices[layer] + 1);
+                var title = source == null ? "空位" : source.Title ?? (source.IsWeb ? source.WebIdentity : source.Label);
+                var card = new Border
+                {
+                    Width = width, Height = height, CornerRadius = new CornerRadius(5),
+                    Background = (Brush)window.FindResource("SettingsSelected"),
+                    BorderBrush = (Brush)window.FindResource("CinemaAccent"), BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 0, 8, 0),
+                    Child = new TextBlock
+                    {
+                        Text = title, FontSize = list.FontSize, VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    }
+                };
+                Canvas.SetLeft(card, layer * offset);
+                Canvas.SetTop(card, layer * offset);
+                dragGhost.Children.Add(card);
+            }
+            dragGhost.Width = width + offset * (indices.Length - 1);
+            dragGhost.Height = height + offset * (indices.Length - 1);
+            dragGhost.Visibility = Visibility.Visible;
+        }
+
+        private void PositionDragGhost(Point point)
+        {
+            double x = Math.Max(0, Math.Min(point.X + 12, viewport.ActualWidth - dragGhost.Width));
+            double y = point.Y + 8;
+            if (y + dragGhost.Height > viewport.ActualHeight)
+                y = point.Y - dragGhost.Height - 8;
+            y = Math.Max(0, Math.Min(y, viewport.ActualHeight - dragGhost.Height));
+            Point at = viewport.TranslatePoint(new Point(x, y), gestureOverlay);
+            Canvas.SetLeft(dragGhost, at.X);
+            Canvas.SetTop(dragGhost, at.Y);
         }
 
         private Rect RowBounds(UIElement row)
@@ -369,6 +419,8 @@ namespace TwinPlay
                 scrollDrag.Stop();
             selectionBox.Visibility = Visibility.Collapsed;
             insertionMarker.Visibility = Visibility.Collapsed;
+            dragGhost.Visibility = Visibility.Collapsed;
+            dragGhost.Children.Clear();
             if (list.IsMouseCaptured)
                 list.ReleaseMouseCapture();
             if (refreshExtent)

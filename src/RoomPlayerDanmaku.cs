@@ -34,9 +34,9 @@ namespace TwinPlay
             danmakuPanel.Child = dock;
 
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
-            danmakuClose = DanmakuButton("×", "CloseDanmaku", "返回观看选项", "CinemaButton");
+            danmakuClose = DanmakuButton("‹", "CloseDanmaku", "返回观看设置", "CinemaButton");
             danmakuClose.Click += delegate { CloseDanmaku(returnToMore: true); };
-            DockPanel.SetDock(danmakuClose, Dock.Right);
+            DockPanel.SetDock(danmakuClose, Dock.Left);
             header.Children.Add(danmakuClose);
             header.Children.Add(new TextBlock { Text = "弹幕", FontSize = 16, FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center });
@@ -324,14 +324,15 @@ namespace TwinPlay
         {
             var browser = web;
             await FlushDanmakuEdits();
-            if (browser == null || browser != web || browser.Settings || !danmakuPanel.IsVisible)
+            if (browser == null || browser != web || browser.Settings || browser.RuntimeVersion == null ||
+                browser.Error != null || !danmakuPanel.IsVisible)
                 return;
             ToggleWebSettings();
             if (!await browser.EditDanmakuAsync(id, null) && web == browser && browser.Settings)
             {
                 ToggleWebSettings();
                 OpenDanmaku();
-                SetDanmakuFeedback("当前官方页面没有打开此项。请重试或查看 B 站设置。");
+                SetDanmakuFeedback("当前官方页面没有打开此项，请重试。");
             }
         }
     }

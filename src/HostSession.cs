@@ -77,14 +77,15 @@ namespace TwinPlay
             }
         }
 
-        private Message? Admit(Peer peer, Guid id, string name, EpisodePlaylist episodes)
+        private Message? Admit(Peer peer, Guid id, string name)
         {
             lock (gate)
             {
                 if (ended)
                     return Message.Ended;
                 var before = room.Playback;
-                if (!room.Join(id, name, episodes))
+                var playlist = room.HostPlaylistForJoin();
+                if (!room.Join(id, name, playlist))
                     return Message.Full;
 
                 Peer previous;
@@ -99,6 +100,8 @@ namespace TwinPlay
                 guests[id] = peer;
                 Network.StartWorker(peer.Write);
                 RoomLog.Write((previous == null ? "HOST_JOIN " : "HOST_REPLACE ") + peer.Endpoint);
+                // The same redacted slots seed the roster and are delivered before the first playback state.
+                peer.Queue(Wire.Encode(Message.JoinedPlaylist, playlist.Write));
                 PublishRoster();
                 if (room.Playback != before)
                     PublishPlayback(PlaybackSnapshot(), "availability");
@@ -304,19 +307,17 @@ namespace TwinPlay
                     var job = new AlignmentJob(peer.Id, request);
                     peer.Alignment = job;
                     RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
-                        "HOST_ALIGNMENT_REQUEST id={0:N} member={1:N} slot={2} center={3:F3}",
-                        request.Id, peer.Id, request.Source.Slot, request.Center));
+                        "HOST_ALIGNMENT_REQUEST id={0:N} member={1:N} slot={2}",
+                        request.Id, peer.Id, request.Source.Slot));
                     alignmentRequested(this, job);
                 }
             }
         }
 
-        public bool SendAlignment(AlignmentJob job, IEnumerable<ComparisonFrame> frames, AlignmentStatus status)
+        public bool SendAlignment(AlignmentJob job, ComparisonFrame frame, AlignmentStatus status)
         {
-            var packets = frames.Select(frame => frame.Encode()).Concat(new[]
-            {
-                new[] { AlignmentResult(job.Request.Id, status) }
-            }).ToArray();
+            var result = AlignmentResult(job.Request.Id, status);
+            var packets = frame == null ? new[] { new[] { result } } : new[] { frame.Encode(), new[] { result } };
             lock (gate)
             {
                 Peer peer;
@@ -470,17 +471,7 @@ namespace TwinPlay
                         var id = Wire.ReadId(hello);
                         var name = Member.ValidateName(hello.ReadString());
                         Wire.RequireEnd(hello);
-                        // Keep the initial hello small so older packages can return their version notice.
-                        WritePacket(Wire.Encode(Message.PlaylistReady));
-                        EpisodePlaylist episodes;
-                        using (var initial = Wire.Read(stream))
-                        {
-                            if ((Message)initial.ReadByte() != Message.EpisodePlaylist)
-                                throw new InvalidDataException("Initial playlist required.");
-                            episodes = EpisodePlaylist.Read(initial);
-                            Wire.RequireEnd(initial);
-                        }
-                        var rejection = host.Admit(this, id, name, episodes);
+                        var rejection = host.Admit(this, id, name);
                         if (rejection.HasValue)
                         {
                             WritePacket(Wire.Encode(rejection.Value));

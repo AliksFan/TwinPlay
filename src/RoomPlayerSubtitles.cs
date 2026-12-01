@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Windows.Controls;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
 using Microsoft.Win32;
@@ -27,8 +26,8 @@ namespace TwinPlay
 
         private void ResetSubtitles()
         {
-            if (subtitleMenu != null)
-                subtitleMenu.IsOpen = false;
+            if (settingsFrom == subtitles)
+                ShowSettingsHome(closeMore);
             subtitleFiles.Clear();
             subtitleTracks.Clear();
             localSubtitle = loadingSubtitle = null;
@@ -80,46 +79,59 @@ namespace TwinPlay
                 extension.Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase));
         }
 
-        private void OpenSubtitleMenu(Button anchor)
+        private string CurrentSubtitleLabel()
         {
-            var menu = NewMenu(anchor);
             if (web != null)
             {
-                AddMenuItem(menu, "关闭字幕", () => SelectWebSubtitle("")).IsChecked =
-                    (webSubtitleObserved ?? webSubtitle).Length == 0;
+                var id = webSubtitleObserved ?? webSubtitle;
+                if (id.Length == 0)
+                    return "关闭";
+                var option = webSubtitles == null ? null : Array.Find(webSubtitles, candidate =>
+                    candidate != null && candidate.Id == id);
+                return option == null ? "开启" : option.Label;
+            }
+            if (localSubtitle != null)
+                return Path.GetFileName(localSubtitle);
+            return player.Spu < 0 ? "关闭" : "开启";
+        }
+
+        private void OpenSubtitleSettings()
+        {
+            settingsOptions.Children.Clear();
+            if (web != null)
+            {
+                var selected = webSubtitleObserved ?? webSubtitle;
+                AddSettingsOption("关闭字幕", () => SelectWebSubtitle(""), selected.Length == 0);
                 if (webSubtitles != null)
                     foreach (var option in webSubtitles)
                         if (option != null && !string.IsNullOrEmpty(option.Id) && !string.IsNullOrEmpty(option.Label))
-                            AddMenuItem(menu, option.Label, () => SelectWebSubtitle(option.Id)).IsChecked =
-                                (webSubtitleObserved ?? webSubtitle) == option.Id;
+                            AddSettingsOption(option.Label, () => SelectWebSubtitle(option.Id), selected == option.Id);
                 if (webSubtitlesNeedLogin)
-                    AddMenuItem(menu, "登录 B 站查看 CC 字幕…", () =>
+                    AddSettingsOption("登录 B 站查看 CC 字幕…", () =>
                         mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(LoginForSubtitle)));
                 else if (webSubtitles == null || webSubtitles.Length == 0)
                 {
                     var episode = source.IsBangumi ? "当前集" : "当前分 P";
-                    AddMenuItem(menu, webSubtitlesKnown || duration > 0 && PlaybackState.Now - webOpening > 8
+                    AddSettingsOption(webSubtitlesKnown || duration > 0 && PlaybackState.Now - webOpening > 8
                         ? episode + " 暂无可用 CC 字幕" : "正在读取" + episode + "的 CC 字幕…", null);
                 }
             }
             else if (player != null)
             {
-                AddMenuItem(menu, "关闭字幕", () => SelectLocalSubtitle(null)).IsChecked = localSubtitle == null && player.Spu < 0;
+                int selectedTrack = player.Spu;
+                AddSettingsOption("关闭字幕", () => SelectLocalSubtitle(null), localSubtitle == null && selectedTrack < 0);
                 foreach (var path in subtitleFiles)
-                    AddMenuItem(menu, Path.GetFileName(path), () => SelectLocalSubtitle(path)).IsChecked =
-                        string.Equals(localSubtitle, path, StringComparison.OrdinalIgnoreCase);
+                    AddSettingsOption(Path.GetFileName(path), () => SelectLocalSubtitle(path),
+                        string.Equals(localSubtitle, path, StringComparison.OrdinalIgnoreCase));
                 if (duration > 0)
                     foreach (var track in player.SpuDescription)
                         if (track.Id >= 0 && !subtitleTracks.ContainsValue(track.Id))
-                            AddMenuItem(menu, track.Name, () => SelectEmbeddedSubtitle(track.Id)).IsChecked =
-                                localSubtitle == null && player.Spu == track.Id;
-                menu.Items.Add(new Separator());
-                AddMenuItem(menu, "导入字幕文件…", () =>
+                            AddSettingsOption(track.Name, () => SelectEmbeddedSubtitle(track.Id),
+                                localSubtitle == null && selectedTrack == track.Id);
+                AddSettingsOption("导入字幕文件…", () =>
                     mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ImportSubtitle)));
             }
-            subtitleMenu = menu;
-            anchor.ContextMenu = menu;
-            menu.IsOpen = true;
+            OpenSettingsOptions("字幕", subtitles);
         }
 
         private void SelectWebSubtitle(string id)

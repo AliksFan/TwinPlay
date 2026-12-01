@@ -83,14 +83,13 @@ namespace TwinPlay
                         case "source": throw new InvalidOperationException("B 站后台预览的分集与当前片源不一致。");
                         case "boundary": return null;
                     }
-                    if (!string.IsNullOrEmpty(frame.Jpeg) && !double.IsNaN(frame.Position) &&
-                        Math.Abs(frame.Position - position) <= 0.015)
+                    if (Math.Abs(frame.Position - position) <= 0.12)
                     {
-                        byte[] jpeg;
-                        try { jpeg = Convert.FromBase64String(frame.Jpeg); }
+                        AlignmentSample sample;
+                        try { sample = frame.ToSample(); }
                         catch (FormatException) { return null; }
-                        if (jpeg.Length >= 4 && jpeg.Length <= ComparisonFrame.MaxBytes)
-                            return new AlignmentSample(frame.Position, jpeg);
+                        if (sample != null)
+                            return sample;
                     }
                 }
                 var interval = timeout - elapsed.Elapsed;

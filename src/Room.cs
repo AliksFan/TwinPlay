@@ -57,10 +57,10 @@ namespace TwinPlay
             HostId = hostId;
             members.Add(new Member(hostId, hostName, true, true));
             playlists.Add(hostId, episodes);
-            Playback = initial == null
-                ? new PlaybackState(0, false, 0, PlaybackState.Now, 1, 0, 0, false, Math.Max(1, episodes.Length))
-                : initial.WithLastSlot(LastSlot(initial.Slot));
+            Playback = WithAvailability(initial ?? new PlaybackState(0, false, 0, PlaybackState.Now, 1, 0, 0, false, 1));
         }
+
+        public EpisodePlaylist HostPlaylistForJoin() { return playlists[HostId].PublicOnly(); }
 
         public bool Join(Guid id, string name, EpisodePlaylist episodes)
         {
@@ -83,7 +83,7 @@ namespace TwinPlay
         {
             members.RemoveAll(member => !member.IsHost && member.Id == id);
             if (id != HostId && playlists.Remove(id))
-                UpdateLastSlot();
+                Playback = WithAvailability(Playback, advanceRevision: true);
         }
 
         public Member[] Snapshot()
@@ -115,7 +115,7 @@ namespace TwinPlay
             EpisodePlaylist before;
             playlists.TryGetValue(id, out before);
             playlists[id] = episodes;
-            UpdateLastSlot();
+            Playback = WithAvailability(Playback, advanceRevision: true);
             return before == null || before.CanShare != episodes.CanShare ||
                 !before.At(Playback.Slot).Equals(episodes.At(Playback.Slot));
         }
@@ -127,22 +127,22 @@ namespace TwinPlay
                 ? playlist : null;
         }
 
-        private void UpdateLastSlot()
+        private PlaybackState WithAvailability(PlaybackState state, bool advanceRevision = false)
         {
-            int lastSlot = LastSlot(Playback.Slot);
-            if (lastSlot == Playback.LastSlot)
-                return;
-            var current = Playback;
-            Playback = new PlaybackState(current.Revision + 1, current.Playing, current.Position, current.Anchor,
-                current.Slot, current.EpisodeRun, current.Timeline, current.AutoAdvance, lastSlot, current.Rate, current.SkipIntroSeconds);
-        }
-
-        private int LastSlot(int currentSlot)
-        {
-            int lastSlot = currentSlot;
+            int lastSlot = state.Slot;
             foreach (var episodes in playlists.Values)
                 lastSlot = Math.Max(lastSlot, episodes.Length);
-            return lastSlot;
+            return state.WithAvailability(lastSlot, FindAvailableSlot(state.Slot, -1, lastSlot),
+                FindAvailableSlot(state.Slot, 1, lastSlot), advanceRevision);
+        }
+
+        private int FindAvailableSlot(int currentSlot, int direction, int lastSlot)
+        {
+            for (int slot = currentSlot + direction; slot >= 1 && slot <= lastSlot; slot += direction)
+                foreach (var episodes in playlists.Values)
+                    if (episodes.HasVideo(slot))
+                        return slot;
+            return 0;
         }
 
         public bool ApplyPlayback(Guid id, PlaybackAction action, double value, long episodeRun)
@@ -184,6 +184,13 @@ namespace TwinPlay
                         return false;
                     SwitchEpisode((int)value, playing);
                     return true;
+                case PlaybackAction.PreviousEpisode:
+                case PlaybackAction.NextEpisode:
+                    int target = action == PlaybackAction.PreviousEpisode ? current.PreviousSlot : current.NextSlot;
+                    if (target == 0 || value != target)
+                        return false;
+                    SwitchEpisode(target, playing);
+                    return true;
                 case PlaybackAction.SetAutoAdvance:
                     if ((value != 0 && value != 1) || auto == (value == 1))
                         return false;
@@ -217,7 +224,8 @@ namespace TwinPlay
                     return false;
             }
             Playback = new PlaybackState(current.Revision + 1, playing, position, now,
-                current.Slot, current.EpisodeRun, timeline, auto, current.LastSlot, rate, skipIntroSeconds);
+                current.Slot, current.EpisodeRun, timeline, auto, current.LastSlot, rate, skipIntroSeconds,
+                current.PreviousSlot, current.NextSlot);
             return true;
         }
 
@@ -230,24 +238,17 @@ namespace TwinPlay
                 return false;
 
             handledEnd = timeline;
-            for (int slot = current.Slot + 1; slot <= current.LastSlot; slot++)
-            {
-                foreach (var memberEpisodes in playlists.Values)
-                {
-                    if (!memberEpisodes.HasVideo(slot))
-                        continue;
-                    SwitchEpisode(slot, true);
-                    return true;
-                }
-            }
-            return false;
+            if (current.NextSlot == 0)
+                return false;
+            SwitchEpisode(current.NextSlot, true);
+            return true;
         }
 
         private void SwitchEpisode(int slot, bool playing)
         {
             var current = Playback;
-            Playback = new PlaybackState(current.Revision + 1, playing, 0, PlaybackState.Now,
-                slot, current.EpisodeRun + 1, current.Timeline + 1, current.AutoAdvance, LastSlot(slot), current.Rate, current.SkipIntroSeconds);
+            Playback = WithAvailability(new PlaybackState(current.Revision + 1, playing, 0, PlaybackState.Now,
+                slot, current.EpisodeRun + 1, current.Timeline + 1, current.AutoAdvance, slot, current.Rate, current.SkipIntroSeconds));
         }
     }
 }

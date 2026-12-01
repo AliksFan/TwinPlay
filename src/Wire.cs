@@ -11,12 +11,12 @@ namespace TwinPlay
         PlaybackRequest, PlaybackState, ClockRequest, ClockReply, MemberLatencies,
         EpisodePlaylist, VideoEnded, ComparisonHeader, ComparisonChunk,
         AlignmentSource, AlignmentRequest, AlignmentCancel, AlignmentStatus,
-        PlaylistReady, PlaylistRequest, PlaylistReply
+        JoinedPlaylist, PlaylistRequest, PlaylistReply
     }
 
     internal static class Wire
     {
-        private const int Version = 8;
+        private const int Version = 10;
         private const int MaxPayload = 4096;
         // A BV entry occupies 16 bytes, including the length-prefixed 12-character ID.
         private const int MaxPlaylistPayload = 16 * EpisodePlaylist.MaxSlots + 36;
@@ -65,7 +65,8 @@ namespace TwinPlay
 
         private static int PayloadLimit(Message message)
         {
-            return message == Message.EpisodePlaylist || message == Message.PlaylistReply ? MaxPlaylistPayload : MaxPayload;
+            return message == Message.EpisodePlaylist || message == Message.PlaylistReply || message == Message.JoinedPlaylist
+                ? MaxPlaylistPayload : MaxPayload;
         }
 
         public static void RequireEnd(BinaryReader input)
@@ -154,6 +155,8 @@ namespace TwinPlay
                         output.Write(value);
                         break;
                     case PlaybackAction.SwitchEpisode:
+                    case PlaybackAction.PreviousEpisode:
+                    case PlaybackAction.NextEpisode:
                         output.Write((ushort)value);
                         break;
                     case PlaybackAction.SetAutoAdvance:
@@ -180,6 +183,8 @@ namespace TwinPlay
                         throw new InvalidDataException("Invalid seek position.");
                     break;
                 case PlaybackAction.SwitchEpisode:
+                case PlaybackAction.PreviousEpisode:
+                case PlaybackAction.NextEpisode:
                     value = ReadSlot(input);
                     break;
                 case PlaybackAction.SetRate:
@@ -228,7 +233,7 @@ namespace TwinPlay
                 output.Write(request.ToByteArray());
                 output.Write(playlist != null);
                 if (playlist != null)
-                    playlist.Write(output, copying: true);
+                    playlist.PublicOnly().Write(output);
             });
         }
 
@@ -268,6 +273,8 @@ namespace TwinPlay
                 output.Write((ushort)state.LastSlot);
                 output.Write(state.Rate);
                 output.Write(state.SkipIntroSeconds);
+                output.Write((ushort)state.PreviousSlot);
+                output.Write((ushort)state.NextSlot);
             });
         }
 
@@ -275,8 +282,10 @@ namespace TwinPlay
         {
             var state = new PlaybackState(ReadSequence(input), input.ReadBoolean(), input.ReadDouble(), ReadClock(input),
                 ReadSlot(input), ReadSequence(input), ReadSequence(input), input.ReadBoolean(), ReadSlot(input),
-                input.ReadDouble(), input.ReadInt32());
+                input.ReadDouble(), input.ReadInt32(), input.ReadUInt16(), input.ReadUInt16());
             if (!PlaybackState.IsValidPosition(state.Position) || state.Slot > state.LastSlot ||
+                state.PreviousSlot >= state.Slot ||
+                (state.NextSlot != 0 && (state.NextSlot <= state.Slot || state.NextSlot > state.LastSlot)) ||
                 !PlaybackState.IsValidRate(state.Rate) || !PlaybackState.IsValidSkipIntroSeconds(state.SkipIntroSeconds) ||
                 state.EpisodeRun > state.Timeline || state.Timeline > state.Revision)
                 throw new InvalidDataException("Invalid playback state.");

@@ -17,6 +17,7 @@ namespace TwinPlay
         private readonly Window window;
         private readonly List<EpisodeSource> sources = new List<EpisodeSource>();
         private readonly ListBox list;
+        private readonly EpisodeLibrary library = new EpisodeLibrary();
         private readonly Action<PlaybackAction, double, long> request;
         private readonly Action<EpisodePlaylist, bool> edited;
         private readonly Action<string, bool> feedback;
@@ -25,6 +26,8 @@ namespace TwinPlay
         private bool inRoom;
         private int roomGeneration;
         private bool showingEpisodes;
+
+        private enum BilibiliTarget { Append, CurrentMissing, SelectedSlot }
 
         public EpisodePanel(Window window, Action<PlaybackAction, double, long> request,
             Action<EpisodePlaylist, bool> edited, Action<string, bool> feedback)
@@ -41,11 +44,13 @@ namespace TwinPlay
             Find<Button>("ImportFiles").Click += delegate { ChooseVideos(0); };
             Find<Button>("OpenBilibili").Click += delegate
             {
-                ChooseBilibili(list.SelectedIndex >= 0 ? list.SelectedIndex + 1 : CurrentSlot, replaceOnly: false);
+                ChooseBilibili(list.SelectedIndex >= 0 ? list.SelectedIndex + 1 : CurrentSlot, BilibiliTarget.Append);
             };
             Find<Button>("ChooseMissingVideo").Click += delegate { ChooseVideos(CurrentSlot); };
-            Find<Button>("ChooseMissingBilibili").Click += delegate { ChooseBilibili(CurrentSlot, replaceOnly: true); };
+            Find<Button>("ChooseMissingBilibili").Click += delegate { ChooseBilibili(CurrentSlot, BilibiliTarget.CurrentMissing); };
             AttachEpisodeInput();
+            AttachPlaylistActions();
+            TryLibraryOperation("无法读取本机分集表。", () => sources.AddRange(library.LoadCurrent()));
             RefreshRows(new[] { 0 });
         }
 
@@ -63,10 +68,12 @@ namespace TwinPlay
                 incoming == null ? existing == null : existing != null && existing.Offset == 0 &&
                     existing.MatchesUrl(incoming.Url)).All(matches => matches))
                 return;
-            sources.Clear();
-            sources.AddRange(copied);
-            InvalidatePickers();
-            Changed(CurrentSlot - 1);
+            ReplacePlaylist(copied, archive: true);
+        }
+
+        public void ApplyJoinedPlaylist(EpisodePlaylist playlist)
+        {
+            ReplacePlaylist(playlist.CopySources(), archive: true, joining: true);
         }
 
         private int CurrentSlot { get { return state == null ? 1 : state.Slot; } }
@@ -104,11 +111,12 @@ namespace TwinPlay
         public void UpdateRoomPanel()
         {
             Find<TextBlock>("SidebarTitle").Text = showingEpisodes ? "分集" : inRoom ? "房间成员" : "房间";
-            Find<StackPanel>("EpisodeImportActions").Visibility = showingEpisodes ? Visibility.Visible : Visibility.Collapsed;
             Find<ScrollViewer>("RoomSetup").Visibility = !showingEpisodes && !inRoom ? Visibility.Visible : Visibility.Collapsed;
             Find<ScrollViewer>("MemberPane").Visibility = !showingEpisodes && inRoom ? Visibility.Visible : Visibility.Collapsed;
             Find<StackPanel>("RoomDetails").Visibility = !showingEpisodes && inRoom ? Visibility.Visible : Visibility.Collapsed;
             Find<TextBlock>("Feedback").Visibility = showingEpisodes ? Visibility.Collapsed : Visibility.Visible;
+            var notice = Find<TextBlock>("EpisodeNotice");
+            notice.Visibility = showingEpisodes && notice.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         public void SetState(PlaybackState next)
@@ -170,34 +178,41 @@ namespace TwinPlay
             Replace(slot, new EpisodeSource(dialog.FileName));
         }
 
-        private void ChooseBilibili(int slot, bool replaceOnly)
+        private void ChooseBilibili(int slot, BilibiliTarget target)
         {
             int room = roomGeneration;
-            var dialog = BilibiliDialog.Show(window, slot, SourceAt(slot), replaceOnly);
-            if (room != roomGeneration || dialog.Result == null)
+            long? episodeRun = state == null ? (long?)null : state.EpisodeRun;
+            var existing = SourceAt(slot);
+            var result = BilibiliDialog.Show(window, existing, replaceOnly: target == BilibiliTarget.SelectedSlot);
+            if (room != roomGeneration || result == null)
                 return;
-            if (dialog.Replace)
+            if (target != BilibiliTarget.Append && !result.All)
             {
-                Replace(slot, dialog.Result[0]);
+                if (target == BilibiliTarget.CurrentMissing &&
+                    (slot != CurrentSlot || episodeRun != (state == null ? (long?)null : state.EpisodeRun) || existing != SourceAt(slot)))
+                {
+                    feedback("当前分集或片源已变化，请从缺片画面重新选择。", true);
+                    return;
+                }
+                Replace(slot, result.Sources[0]);
                 return;
             }
-            if (dialog.Result.Length > EpisodePlaylist.MaxSlots - sources.Count)
+            if (result.Sources.Length > EpisodePlaylist.MaxSlots - sources.Count)
             {
                 feedback("本机分集表最多支持 " + EpisodePlaylist.MaxSlots + " 格。", true);
                 return;
             }
             int first = sources.Count;
-            sources.AddRange(dialog.Result);
             ShowSidebar(true);
-            Changed(first);
+            ChangeSources(sources.Concat(result.Sources), new[] { first });
         }
 
         private void Replace(int slot, EpisodeSource source)
         {
-            while (sources.Count < slot)
-                sources.Add(null);
-            sources[slot - 1] = source;
-            Changed(slot - 1, slot == CurrentSlot);
+            var replacement = new EpisodeSource[Math.Max(sources.Count, slot)];
+            sources.CopyTo(replacement);
+            replacement[slot - 1] = source;
+            ChangeSources(replacement, new[] { slot - 1 }, reopen: slot == CurrentSlot);
         }
 
         private void Import(IEnumerable<string> files)
@@ -211,9 +226,7 @@ namespace TwinPlay
             }
 
             Array.Sort(sorted, CompareNames);
-            sources.Clear();
-            sources.AddRange(sorted.Select(path => new EpisodeSource(path)));
-            Changed(CurrentSlot - 1);
+            ReplacePlaylist(sorted.Select(path => new EpisodeSource(path)), archive: true);
         }
 
         private static int CompareNames(string left, string right)
@@ -234,10 +247,11 @@ namespace TwinPlay
         {
             if (!CanClear(selected))
                 return;
+            var replacement = sources.ToArray();
             foreach (int index in selected)
-                if (index < sources.Count)
-                    sources[index] = null;
-            Changed(selected);
+                if (index < replacement.Length)
+                    replacement[index] = null;
+            ChangeSources(replacement, selected);
         }
 
         private bool CanInsert(int[] selected)
@@ -250,10 +264,11 @@ namespace TwinPlay
             if (!CanInsert(selected))
                 return;
             int index = selected.Last() + 1;
-            while (sources.Count < index)
-                sources.Add(null);
-            sources.Insert(index, null);
-            Changed(index);
+            var replacement = new List<EpisodeSource>(sources);
+            while (replacement.Count < index)
+                replacement.Add(null);
+            replacement.Insert(index, null);
+            ChangeSources(replacement, new[] { index });
         }
 
         private void MoveSelected(int[] selected, int boundary)
@@ -283,9 +298,7 @@ namespace TwinPlay
                 FocusRow(destination);
                 return;
             }
-            sources.Clear();
-            sources.AddRange(reordered);
-            Changed(newSelection);
+            ChangeSources(reordered, newSelection);
         }
 
         private bool CanSwitch(int[] selected)
@@ -305,16 +318,33 @@ namespace TwinPlay
                 request(PlaybackAction.SwitchEpisode, selected[0] + 1, state.EpisodeRun);
         }
 
-        private void Changed(int selected, bool reopen = false)
+        private bool ReplacePlaylist(IEnumerable<EpisodeSource> replacement, bool archive, bool joining = false)
         {
-            Changed(new[] { selected }, reopen);
+            return ChangeSources(replacement, new[] { CurrentSlot - 1 }, archive: archive, replaceTable: true, joining: joining);
         }
 
-        private void Changed(int[] selected, bool reopen = false)
+        private bool ChangeSources(IEnumerable<EpisodeSource> replacement, int[] selected, bool reopen = false,
+            bool archive = false, bool replaceTable = false, bool joining = false)
         {
+            var next = replacement.ToArray();
+            var previous = archive ? EpisodeLibrary.Snapshot.Capture(sources) : null;
+            bool saved = TryLibraryOperation("无法保存本机分集表。", () => library.Save(EpisodeLibrary.Snapshot.Capture(next), previous));
+            if (!saved && !joining)
+                return false;
+            if (replaceTable)
+                InvalidatePickers();
+            sources.Clear();
+            sources.AddRange(next);
             RefreshRows(selected, focusSelection: true);
-            feedback("", false);
-            edited(Playlist, reopen);
+            if (saved)
+                SetEpisodeNotice("");
+            // The joined room publishes the guest's adopted playlist after installing its first playback state.
+            if (!joining)
+            {
+                feedback("", false);
+                edited(Playlist, reopen);
+            }
+            return saved;
         }
 
         private int[] SelectedIndices()
@@ -338,6 +368,8 @@ namespace TwinPlay
         private void RefreshRows(int[] selected, bool focusSelection = false)
         {
             int extent = RowCount;
+            Find<Button>("ClearPlaylist").IsEnabled = sources.Count > 0;
+            Find<Button>("OrderPlaylist").IsEnabled = sources.Count > 0;
             bool focused = list.IsKeyboardFocusWithin || episodeMenu.IsKeyboardFocusWithin;
             int focusedIndex = RowIndex(Keyboard.FocusedElement as DependencyObject);
             EndEpisodeGesture();
@@ -370,6 +402,7 @@ namespace TwinPlay
             public int Index { get; private set; }
             public string Number { get; private set; }
             public string FileName { get; private set; }
+            public string Tooltip { get; private set; }
             public bool IsCurrent { get; private set; }
             public bool IsEmpty { get; private set; }
             public string AccessibleName
@@ -383,6 +416,7 @@ namespace TwinPlay
                 Number = slot.ToString();
                 IsEmpty = source == null;
                 FileName = source == null ? "空位" : source.Label;
+                Tooltip = source == null ? FileName : source.FilePath ?? FileName;
                 IsCurrent = current;
             }
         }

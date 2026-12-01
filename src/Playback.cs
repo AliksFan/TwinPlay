@@ -7,7 +7,7 @@ namespace TwinPlay
     internal enum PlaybackAction : byte
     {
         Play = 1, Pause, Seek, SwitchEpisode, SetAutoAdvance,
-        SetRate, SetSkipIntroSeconds, SkipIntro, SeekRelative
+        SetRate, SetSkipIntroSeconds, SkipIntro, SeekRelative, PreviousEpisode, NextEpisode
     }
 
     internal sealed class PlaybackState
@@ -21,13 +21,15 @@ namespace TwinPlay
         public readonly long Timeline;
         public readonly bool AutoAdvance;
         public readonly int LastSlot;
+        public readonly int PreviousSlot;
+        public readonly int NextSlot;
         public readonly double Rate;
         public readonly int SkipIntroSeconds;
         public const int MaxSkipIntroSeconds = 3600;
 
         public PlaybackState(long revision, bool playing, double position, double anchor,
             int slot, long episodeRun, long timeline, bool autoAdvance, int lastSlot,
-            double rate = 1, int skipIntroSeconds = 90)
+            double rate = 1, int skipIntroSeconds = 90, int previousSlot = 0, int nextSlot = 0)
         {
             Revision = revision;
             Playing = playing;
@@ -38,6 +40,8 @@ namespace TwinPlay
             Timeline = timeline;
             AutoAdvance = autoAdvance;
             LastSlot = lastSlot;
+            PreviousSlot = previousSlot;
+            NextSlot = nextSlot;
             Rate = rate;
             SkipIntroSeconds = skipIntroSeconds;
         }
@@ -54,24 +58,28 @@ namespace TwinPlay
 
         public PlaybackState AtLocalAnchor(double anchor)
         {
-            return new PlaybackState(Revision, Playing, Position, anchor, Slot, EpisodeRun, Timeline, AutoAdvance, LastSlot, Rate, SkipIntroSeconds);
+            return new PlaybackState(Revision, Playing, Position, anchor, Slot, EpisodeRun, Timeline,
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
         }
 
         public PlaybackState SnapshotAt(double now)
         {
-            return new PlaybackState(Revision, Playing, PositionAt(now), now, Slot, EpisodeRun, Timeline, AutoAdvance, LastSlot, Rate, SkipIntroSeconds);
+            return new PlaybackState(Revision, Playing, PositionAt(now), now, Slot, EpisodeRun, Timeline,
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
         }
 
-        public PlaybackState WithLastSlot(int lastSlot)
+        public PlaybackState WithAvailability(int lastSlot, int previousSlot, int nextSlot, bool advanceRevision)
         {
-            return lastSlot == LastSlot ? this : new PlaybackState(Revision, Playing, Position, Anchor,
-                Slot, EpisodeRun, Timeline, AutoAdvance, lastSlot, Rate, SkipIntroSeconds);
+            if (lastSlot == LastSlot && previousSlot == PreviousSlot && nextSlot == NextSlot)
+                return this;
+            return new PlaybackState(Revision + (advanceRevision ? 1 : 0), Playing, Position, Anchor,
+                Slot, EpisodeRun, Timeline, AutoAdvance, lastSlot, Rate, SkipIntroSeconds, previousSlot, nextSlot);
         }
 
         public PlaybackState PausedAt(double position)
         {
             return new PlaybackState(Revision + 1, false, position, Now, Slot, EpisodeRun, Timeline,
-                AutoAdvance, LastSlot, Rate, SkipIntroSeconds);
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
         }
 
         public static bool IsValidRate(double rate)

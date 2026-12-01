@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -10,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
 using LibVLCSharp.WPF;
+using VisualTreeHelper = System.Windows.Media.VisualTreeHelper;
 
 namespace TwinPlay
 {
@@ -19,7 +21,7 @@ namespace TwinPlay
         private const double SeekTolerance = 0.04;
         private readonly Grid surface;
         private readonly Slider slider;
-        private readonly Button play;
+        private readonly Button play, previousEpisode, nextEpisode;
         private readonly TextBlock time;
         private readonly TextBlock status;
         private readonly TextBlock name;
@@ -27,7 +29,6 @@ namespace TwinPlay
         private readonly TextBlock message;
         private readonly Border cover;
         private readonly Grid playbackBar;
-        private readonly Button webSettings;
         private readonly TextBox offsetInput;
         private readonly Button applyOffset;
         private readonly Button resetOffset;
@@ -38,10 +39,11 @@ namespace TwinPlay
         private Task<LibVLC> engineOpening;
         private VideoView view;
         private MediaPlayer player;
+        private double localVideoAspect;
         private EpisodeSource source;
         private PlaybackState state;
         private BilibiliBrowser web;
-        private bool webSampling;
+        private BilibiliBrowser webSampling;
         private bool webRetriedIdentity;
         private string webAccess;
         private long webSerial;
@@ -71,8 +73,12 @@ namespace TwinPlay
             this.request = request;
             this.reportVideoEnd = reportVideoEnd;
             surface = (Grid)window.FindName("VideoSurface");
+            surface.SizeChanged += delegate { LayoutLocalVideo(); };
+            window.DpiChanged += delegate { LayoutLocalVideo(); };
             slider = (Slider)window.FindName("SeekVideo");
             play = (Button)window.FindName("TogglePlay");
+            previousEpisode = (Button)window.FindName("PreviousEpisode");
+            nextEpisode = (Button)window.FindName("NextEpisode");
             time = (TextBlock)window.FindName("PlayerTime");
             status = (TextBlock)window.FindName("PlayerStatus");
             name = (TextBlock)window.FindName("MediaName");
@@ -80,11 +86,11 @@ namespace TwinPlay
             message = (TextBlock)window.FindName("MediaMessage");
             cover = (Border)window.FindName("MediaCover");
             playbackBar = (Grid)window.FindName("PlaybackBar");
-            webSettings = (Button)window.FindName("BilibiliSettings");
             offsetInput = (TextBox)window.FindName("PersonalOffset");
             applyOffset = (Button)window.FindName("ApplyPersonalOffset");
             resetOffset = (Button)window.FindName("ResetPersonalOffset");
             InitializePlayerControls(window);
+            InitializeBiliQuality();
             applyOffset.Click += delegate { ApplyOffset(false); };
             resetOffset.Click += delegate { ApplyOffset(true); };
             offsetInput.KeyDown += delegate(object sender, KeyEventArgs args)
@@ -95,9 +101,10 @@ namespace TwinPlay
                     args.Handled = true;
                 }
             };
-            webSettings.Click += delegate { ToggleWebSettings(); };
 
             play.Click += delegate { TogglePlayback(); };
+            previousEpisode.Click += delegate { RequestRoomControl(PlaybackAction.PreviousEpisode, state.PreviousSlot); };
+            nextEpisode.Click += delegate { RequestRoomControl(PlaybackAction.NextEpisode, state.NextSlot); };
             slider.PreviewMouseLeftButtonDown += StartSeek;
             slider.PreviewMouseMove += MoveSeek;
             slider.PreviewMouseLeftButtonUp += FinishSeek;
@@ -225,18 +232,21 @@ namespace TwinPlay
 
         private async void OpenWeb(EpisodeSource selected)
         {
+            var openingGeneration = mediaGeneration + 1;
             CloseMedia();
-            web = new BilibiliBrowser(watchInput: true);
-            web.MediaInput += OnMediaInput;
-            surface.Children.Add(web.View);
+            if (mediaGeneration != openingGeneration)
+                return;
+            var opened = new BilibiliBrowser(watchInput: true);
+            web = opened;
+            opened.MediaInput += OnMediaInput;
+            surface.Children.Add(opened.View);
             SetMediaName(selected.ShowTitle ?? selected.Title ?? selected.WebIdentity, selected.PartLabel,
                 selected.ShowTitle != null && selected.Title != selected.ShowTitle ? selected.Title : null);
             webOpening = PlaybackState.Now;
-            webSettings.Visibility = Visibility.Visible;
-            webSettings.IsEnabled = false;
             ShowMessage("正在打开 B 站视频…");
             UpdateControls();
-            await web.OpenAsync(selected);
+            if (web == opened)
+                await opened.OpenAsync(selected);
         }
 
         private void ToggleWebSettings()
@@ -267,11 +277,11 @@ namespace TwinPlay
             var browser = web;
             if (browser == null || state == null || holdingForSolo)
                 return;
-            webSettings.IsEnabled = browser.RuntimeVersion != null && browser.Error == null;
             var now = PlaybackState.Now;
             if (browser.Error != null)
             {
                 duration = 0;
+                ResetWebQuality(browser.Error);
                 DisableDanmaku("B 站播放器打开失败。重新打开片源后可读取弹幕设置。");
                 if (!browser.Settings)
                 {
@@ -282,29 +292,36 @@ namespace TwinPlay
                 return;
             }
             if (duration == 0 && webAccess == null && now - webOpening > 25 && !browser.Settings)
-                ShowMessage("B 站视频还未就绪。可打开「B 站设置」检查登录和播放提示。");
-            if (webSampling || now < webSampleAfter)
+                ShowMessage("B 站视频还未就绪。可检查网络、登录状态或重新打开片源。");
+            ExpireWebQuality(now);
+            if (webSampling == browser || now < webSampleAfter)
                 return;
             var room = state;
             var serial = webSerial;
             var target = room.PositionAt(now) + PersonalOffset;
             var localPlay = room.Playing && target >= 0;
-            webSampling = true;
+            var quality = pendingWebQuality;
+            var qualityRequest = quality.HasValue ? webQualityRequest : 0;
+            webSampling = browser;
             webSampleAfter = now + 0.18;
             BilibiliSample sample;
             try
             {
                 sample = await browser.StepAsync(target, localPlay, serial, source.Cid == 0, room.Rate,
-                    volume.Value / 100, muted, webSubtitle, danmakuOptions: danmakuPanel.IsVisible);
+                    volume.Value / 100, muted, webSubtitle, danmakuOptions: danmakuPanel.IsVisible,
+                    quality: quality, qualityRequest: qualityRequest);
             }
-            finally { webSampling = false; }
-            if (web != browser || serial != webSerial || sample == null)
+            finally { if (webSampling == browser) webSampling = null; }
+            if (web != browser || serial != webSerial || sample == null || holdingForSolo)
                 return;
             var access = sample.AccessMessage;
             if (access != null)
             {
                 if (webAccess != sample.Access)
+                {
                     RoomLog.Write("BILI_PLAYBACK_ACCESS " + source.WebIdentity + " " + sample.Access);
+                    ResetWebQuality(access);
+                }
                 webAccess = sample.Access;
                 duration = 0;
                 DisableDanmaku("当前 B 站片源的访问受限，无法读取弹幕设置。");
@@ -323,6 +340,7 @@ namespace TwinPlay
             if (sample.Mismatch || sample.MissingPart || source.Cid != 0 && sample.Cid != 0 && sample.Cid != source.Cid)
             {
                 ResetWebSubtitles();
+                ResetWebQuality();
                 DisableDanmaku("正在恢复指定分集，弹幕设置暂不可用。");
                 duration = 0;
                 UpdateControls();
@@ -351,6 +369,12 @@ namespace TwinPlay
             }
             if (!browser.Settings)
             {
+                ReadWebQuality(sample, qualityRequest);
+                if (RefreshPausedQualityFrame(sample, qualityRequest, room.Playing, now))
+                {
+                    await browser.OpenAsync(source);
+                    return;
+                }
                 ReadWebSubtitles(sample);
                 ReadDanmaku(sample);
             }
@@ -447,6 +471,14 @@ namespace TwinPlay
             var opened = new MediaPlayer(engine) { EnableKeyInput = false, EnableMouseInput = false };
             var buffering = new VlcBuffering();
             opened.Buffering += delegate(object sender, MediaPlayerBufferingEventArgs args) { buffering.Update(args.Cache); };
+            opened.Vout += delegate
+            {
+                surface.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (player == opened && opened.VoutCount > 0)
+                        ReadLocalVideoAspect();
+                }));
+            };
             vlcBuffering = buffering;
             player = opened;
             view = new VideoView { MediaPlayer = opened, Focusable = false };
@@ -480,6 +512,48 @@ namespace TwinPlay
             UpdateControls();
         }
 
+        private void ReadLocalVideoAspect()
+        {
+            using (var media = player.Media)
+            {
+                var tracks = media == null ? null : media.Tracks;
+                if (tracks == null)
+                    return;
+                int selected = player.VideoTrack;
+                var video = tracks.FirstOrDefault(track => track.TrackType == TrackType.Video && track.Id == selected);
+                if (video.TrackType != TrackType.Video)
+                    video = tracks.FirstOrDefault(track => track.TrackType == TrackType.Video);
+                if (video.TrackType != TrackType.Video)
+                    return;
+                var format = video.Data.Video;
+                if (format.Width == 0 || format.Height == 0)
+                    return;
+                double aspect = (double)format.Width / format.Height;
+                if (format.SarNum > 0 && format.SarDen > 0)
+                    aspect *= (double)format.SarNum / format.SarDen;
+                if (format.Orientation >= VideoOrientation.LeftTop)
+                    aspect = 1 / aspect;
+                localVideoAspect = aspect;
+            }
+            LayoutLocalVideo();
+        }
+
+        private void LayoutLocalVideo()
+        {
+            double width = surface.ActualWidth, height = surface.ActualHeight;
+            if (view == null || localVideoAspect <= 0 || width <= 0 || height <= 0)
+                return;
+            // Grow the native presenter around the viewport center. Its parent HWND clips
+            // the excess without changing the source format VLC uses for snapshots.
+            double extraX = Math.Max(0, height * localVideoAspect - width) / 2;
+            double extraY = Math.Max(0, width / localVideoAspect - height) / 2;
+            // Cover native integer rounding when VLC fits a picture to the presenter.
+            var padding = VisualTreeHelper.GetDpi(surface);
+            extraX += 2 / padding.DpiScaleX;
+            extraY += 2 / padding.DpiScaleY;
+            view.Margin = new Thickness(-extraX, -extraY, -extraX, -extraY);
+        }
+
         private void SetMediaName(string title, string part = null, string detail = null)
         {
             Find<Border>("SourceTitle").Visibility = title.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -500,6 +574,7 @@ namespace TwinPlay
             message.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             Find<WrapPanel>("ChooseMissing").Visibility = offerSelection ? Visibility.Visible : Visibility.Collapsed;
             cover.Visibility = Visibility.Visible;
+            ShowPlaybackControls();
         }
 
         private void HideMessage()
@@ -507,6 +582,7 @@ namespace TwinPlay
             cover.Visibility = Visibility.Collapsed;
             if (web != null)
                 web.View.Visibility = Visibility.Visible;
+            ShowPlaybackControls();
         }
 
         private void CloseMedia()
@@ -523,11 +599,10 @@ namespace TwinPlay
             webPosition = null;
             var closingWeb = web;
             web = null;
+            ResetWebQuality();
             if (closingWeb != null)
             {
                 surface.Children.Remove(closingWeb.View);
-                closingWeb.Dispose();
-                webSettings.Visibility = Visibility.Collapsed;
                 if (closingWeb.Settings)
                     SetOfficialPage(false);
             }
@@ -540,6 +615,7 @@ namespace TwinPlay
                 player.Dispose();
                 view = null;
                 player = null;
+                localVideoAspect = 0;
             }
             openDeadline = 0;
             openingPosition = null;
@@ -558,6 +634,8 @@ namespace TwinPlay
             slider.Value = 0;
             slider.Maximum = 1;
             updatingSlider = false;
+            if (closingWeb != null)
+                closingWeb.Dispose();
         }
 
         private void Update(bool changed = false, bool checkLocalState = false, bool moved = false)
@@ -670,6 +748,7 @@ namespace TwinPlay
                 }
                 openDeadline = 0;
                 duration = lengthSeconds;
+                ReadLocalVideoAspect();
                 updatingSlider = true;
                 slider.Maximum = duration;
                 updatingSlider = false;
@@ -722,6 +801,9 @@ namespace TwinPlay
         {
             UpdateSharedControls();
             play.IsEnabled = slider.IsEnabled = CanOperate;
+            bool canSwitchEpisode = !holdingForSolo && canControl && state != null && (web == null || !web.Settings);
+            previousEpisode.IsEnabled = canSwitchEpisode && state.PreviousSlot != 0;
+            nextEpisode.IsEnabled = canSwitchEpisode && state.NextSlot != 0;
             offsetInput.IsEnabled = applyOffset.IsEnabled = resetOffset.IsEnabled = inRoom && source != null && !holdingForSolo;
             if (!CanOperate && dragging)
                 slider.ReleaseMouseCapture();
@@ -731,7 +813,6 @@ namespace TwinPlay
                 playIcon.Data = icon;
                 System.Windows.Automation.AutomationProperties.SetName(play, icon == PauseIcon ? "暂停" : "播放");
             }
-            Find<WrapPanel>("CalibrationBar").Visibility = inRoom ? Visibility.Visible : Visibility.Collapsed;
             var text = inRoom ? canControl ? "可控制播放" : "跟随观看" : "单人观看";
             if (state != null)
                 text += (inRoom ? " · 房间" : " · ") + (state.Playing ? "播放中" : "已暂停");
@@ -801,6 +882,7 @@ namespace TwinPlay
                 return;
             SetSeekPreview(args);
             var position = slider.Value;
+            ShowPlaybackControls();
             slider.ReleaseMouseCapture();
             if (slider.IsKeyboardFocused)
                 Keyboard.Focus(chrome);

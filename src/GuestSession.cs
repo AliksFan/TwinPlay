@@ -17,7 +17,7 @@ namespace TwinPlay
         private readonly IPAddress source;
         private readonly Guid id;
         private readonly string name;
-        private readonly EpisodePlaylist initialEpisodes;
+        private readonly Action<GuestSession, EpisodePlaylist, Member[], PlaybackState> admitted;
         private readonly Action<GuestSession, Member[]> changed;
         private readonly Action<GuestSession, PlaybackState> playbackChanged;
         private readonly Action<GuestSession, MemberLatency[]> latenciesChanged;
@@ -37,7 +37,8 @@ namespace TwinPlay
         private bool joined;
         private int stopping;
 
-        public GuestSession(IPAddress source, IPAddress host, Guid id, string name, EpisodePlaylist initialEpisodes,
+        public GuestSession(IPAddress source, IPAddress host, Guid id, string name,
+            Action<GuestSession, EpisodePlaylist, Member[], PlaybackState> admitted,
             Action<GuestSession, Member[]> changed, Action<GuestSession, PlaybackState> playbackChanged,
             Action<GuestSession, MemberLatency[]> latenciesChanged,
             Action<GuestSession, string> finished, Action<GuestSession, ComparisonFrame> frameReceived,
@@ -49,7 +50,7 @@ namespace TwinPlay
             destination = new IPEndPoint(host, Network.Port);
             this.id = id;
             this.name = name;
-            this.initialEpisodes = initialEpisodes;
+            this.admitted = admitted;
             this.changed = changed;
             this.playbackChanged = playbackChanged;
             this.latenciesChanged = latenciesChanged;
@@ -84,55 +85,47 @@ namespace TwinPlay
                 RoomLog.Write("GUEST_CONNECTED " + client.Client.LocalEndPoint + " -> " + client.Client.RemoteEndPoint);
                 stream = client.GetStream();
                 Send(Wire.Hello(id, name));
-                Network.StartWorker(WriteRequests);
-                bool sentPlaylist = false;
+                var rejection = ReadAdmission();
+                if (rejection != null)
+                {
+                    result = rejection;
+                    return;
+                }
                 while (true)
                 {
                     using (var input = Wire.Read(stream))
                     {
                         var message = (Message)input.ReadByte();
-                        if (message == Message.PlaylistReady && !sentPlaylist)
-                        {
-                            Wire.RequireEnd(input);
-                            Send(Wire.Playlist(initialEpisodes));
-                            sentPlaylist = true;
-                            continue;
-                        }
-                        if (message == Message.Roster && sentPlaylist)
+                        if (message == Message.Roster)
                         {
                             var members = Wire.ReadRoster(input, id);
-                            if (!joined)
-                                SendClockRequest();
-                            lock (sendGate)
-                                joined = true;
-                            client.ReceiveTimeout = Network.ReadTimeout;
                             RoomLog.Write("GUEST_ROSTER members=" + members.Length);
                             changed(this, members);
                             continue;
                         }
-                        if (message == Message.PlaybackState && joined)
+                        if (message == Message.PlaybackState)
                         {
                             var next = Wire.ReadPlayback(input);
-                            if (hostPlayback != null && (next.Revision < hostPlayback.Revision ||
-                                (next.Revision == hostPlayback.Revision && next.Anchor <= hostPlayback.Anchor)))
+                            if (next.Revision < hostPlayback.Revision ||
+                                (next.Revision == hostPlayback.Revision && next.Anchor <= hostPlayback.Anchor))
                                 continue;
-                            bool refreshed = hostPlayback != null && next.Revision == hostPlayback.Revision;
+                            bool refreshed = next.Revision == hostPlayback.Revision;
                             hostPlayback = next;
                             RoomLog.Write((refreshed ? "GUEST_SYNC " : "GUEST_PLAYBACK ") + hostPlayback);
                             PublishPlayback(PlaybackState.Now);
                             continue;
                         }
-                        if (message == Message.ClockReply && joined)
+                        if (message == Message.ClockReply)
                         {
                             ReadClockReply(input);
                             continue;
                         }
-                        if (message == Message.MemberLatencies && joined)
+                        if (message == Message.MemberLatencies)
                         {
                             latenciesChanged(this, Wire.ReadLatencies(input));
                             continue;
                         }
-                        if (message == Message.PlaylistReply && joined)
+                        if (message == Message.PlaylistReply)
                         {
                             var request = Wire.ReadId(input);
                             var playlist = input.ReadBoolean() ? EpisodePlaylist.Read(input, copying: true) : null;
@@ -142,7 +135,7 @@ namespace TwinPlay
                             playlistReceived(this, request, playlist);
                             continue;
                         }
-                        if (message == Message.Ping && joined)
+                        if (message == Message.Ping)
                         {
                             var sent = Wire.ReadClock(input);
                             Wire.RequireEnd(input);
@@ -150,14 +143,14 @@ namespace TwinPlay
                             SendClockRequest();
                             continue;
                         }
-                        if ((message == Message.ComparisonHeader || message == Message.ComparisonChunk) && joined)
+                        if (message == Message.ComparisonHeader || message == Message.ComparisonChunk)
                         {
                             var frame = comparisons.Read(message, input);
                             if (frame != null)
                                 frameReceived(this, frame);
                             continue;
                         }
-                        if (message == Message.AlignmentSource && joined)
+                        if (message == Message.AlignmentSource)
                         {
                             var alignmentSource = AlignmentSource.Read(input);
                             Wire.RequireEnd(input);
@@ -165,34 +158,24 @@ namespace TwinPlay
                                 alignmentSourceChanged(this, alignmentSource);
                             continue;
                         }
-                        if (message == Message.AlignmentStatus && joined)
+                        if (message == Message.AlignmentStatus)
                         {
                             var request = Wire.ReadId(input);
                             var status = (AlignmentStatus)input.ReadByte();
                             Wire.RequireEnd(input);
-                            if (request == Guid.Empty || status < AlignmentStatus.Partial || status > AlignmentStatus.Busy)
+                            if (request == Guid.Empty || status < AlignmentStatus.Complete || status > AlignmentStatus.Busy)
                                 throw new InvalidDataException("Invalid alignment status.");
                             RoomLog.Write("GUEST_ALIGNMENT_WIRE id=" + request.ToString("N") + " status=" + status);
                             alignmentStatusChanged(this, request, status);
                             continue;
                         }
 
+                        if (message != Message.Ended)
+                            throw new InvalidDataException("Unexpected host message.");
                         Wire.RequireEnd(input);
-                        switch (message)
-                        {
-                            case Message.Ended:
-                                result = "房主已结束房间。";
-                                RoomLog.Write("GUEST_ROOM_ENDED");
-                                return;
-                            case Message.Full:
-                                result = "房间已满。";
-                                return;
-                            case Message.Incompatible:
-                                result = "两端的 TwinPlay 版本不匹配。请使用同一个试用版本。";
-                                return;
-                            default:
-                                throw new InvalidDataException("Unexpected host message.");
-                        }
+                        result = "房主已结束房间。";
+                        RoomLog.Write("GUEST_ROOM_ENDED");
+                        return;
                     }
                 }
             }
@@ -211,6 +194,50 @@ namespace TwinPlay
                 if (Volatile.Read(ref stopping) == 0)
                     finished(this, result);
             }
+        }
+
+        private string ReadAdmission()
+        {
+            EpisodePlaylist playlist;
+            using (var input = Wire.Read(stream))
+            {
+                var message = (Message)input.ReadByte();
+                if (message != Message.JoinedPlaylist)
+                {
+                    Wire.RequireEnd(input);
+                    switch (message)
+                    {
+                        case Message.Ended: return "房主已结束房间。";
+                        case Message.Full: return "房间已满。";
+                        case Message.Incompatible: return "两端的 TwinPlay 版本不匹配。请使用同一个试用版本。";
+                        default: throw new InvalidDataException("Admission playlist required.");
+                    }
+                }
+                playlist = EpisodePlaylist.ReadPublic(input);
+                Wire.RequireEnd(input);
+            }
+            Member[] members;
+            using (var input = Wire.Read(stream))
+            {
+                if ((Message)input.ReadByte() != Message.Roster)
+                    throw new InvalidDataException("Initial roster required.");
+                members = Wire.ReadRoster(input, id);
+            }
+            using (var input = Wire.Read(stream))
+            {
+                if ((Message)input.ReadByte() != Message.PlaybackState)
+                    throw new InvalidDataException("Initial playback state required.");
+                hostPlayback = Wire.ReadPlayback(input);
+            }
+
+            client.ReceiveTimeout = Network.ReadTimeout;
+            lock (sendGate)
+                joined = true;
+            Network.StartWorker(WriteRequests);
+            RoomLog.Write("GUEST_ROSTER members=" + members.Length);
+            RoomLog.Write("GUEST_PLAYBACK " + hostPlayback);
+            admitted(this, playlist, members, hostPlayback.AtLocalAnchor(PlaybackState.Now));
+            return null;
         }
 
         private void SendClockRequest()
