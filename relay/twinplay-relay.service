@@ -1,0 +1,25 @@
+[Unit]
+Description=TwinPlay room relay
+After=network.target
+
+[Service]
+Type=simple
+User=twinplay-relay
+Group=twinplay-relay
+WorkingDirectory=/opt/twinplay-relay/current
+StateDirectory=twinplay-relay
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /opt/twinplay-relay/current/server.py --bind 0.0.0.0 --port 49443 --cert /etc/twinplay-relay/fullchain.pem --key /etc/twinplay-relay/privkey.pem --room-code-db /var/lib/twinplay-relay/room-codes.sqlite3
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=8s
+LimitNOFILE=4096
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

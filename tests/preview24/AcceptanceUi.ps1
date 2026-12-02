@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][string]$SessionFile,
     [string]$BaselineRoot = (Join-Path $PSScriptRoot '../..')
 )
-. (Join-Path $BaselineRoot 'evidence/preview22-cinema/CinemaUi.ps1') $SessionFile
+. (Join-Path $PSScriptRoot '../ui/CinemaUi.ps1') $SessionFile
 
 function Rectangle([string]$Role) {
     $window = WindowFor $Role

@@ -18,6 +18,8 @@ namespace TwinPlay
         public const int HandshakeTimeout = 8000;
         public const int ReadTimeout = 20000;
         public const int WriteTimeout = 2500;
+        public const int RelayRetrySeconds = 60;
+        public const int RelayMemberGraceSeconds = 90;
 
         private static int RoomPort()
         {
@@ -67,6 +69,15 @@ namespace TwinPlay
             client.NoDelay = true;
             client.SendTimeout = WriteTimeout;
             client.ReceiveTimeout = HandshakeTimeout;
+        }
+
+        public static void SetStreamTimeouts(Stream stream, int readTimeout)
+        {
+            if (stream.CanTimeout)
+            {
+                stream.ReadTimeout = readTimeout;
+                stream.WriteTimeout = WriteTimeout;
+            }
         }
 
         public static void StartWorker(ThreadStart action)

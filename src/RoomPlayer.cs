@@ -174,6 +174,20 @@ namespace TwinPlay
             return fallback;
         }
 
+        public PlaybackState SnapshotForSolo()
+        {
+            double position = Math.Max(0, state.PositionAt(PlaybackState.Now) + PersonalOffset);
+            if (duration > 0)
+            {
+                if (player != null && player.Time >= 0)
+                    position = player.Time / 1000.0;
+                else if (webPosition.HasValue)
+                    position = webPosition.Value;
+                position = Math.Min(position, duration);
+            }
+            return state.WithPlayhead(position, state.Playing && !atEnd);
+        }
+
         public void SetState(PlaybackState next, EpisodeSource selected, bool reopen = false,
             bool joining = false, bool holdFrame = false)
         {

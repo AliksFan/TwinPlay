@@ -7,7 +7,9 @@ param(
     [string]$BaselineRoot = (Join-Path $PSScriptRoot '../..'),
     [string]$Case = 'Room',
     [string[]]$Roles = @('host','guest','observer'),
-    [ValidateSet('0.1.0-preview.28','0.1.0-preview.29')][string]$ExpectedVersion = '0.1.0-preview.28',
+    [ValidateSet('0.1.0-preview.28','0.1.0-preview.29','0.1.0-preview.30','0.1.0')][string]$ExpectedVersion = '0.1.0-preview.28',
+    [ValidateSet('Radmin','Relay','RoomCode')][string]$Network = 'Radmin',
+    [string]$VlcDirectory,
     [ValidateRange(20,900)][int]$TimeoutSeconds = 230,
     [switch]$PhysicalInput,
     [switch]$Child
@@ -21,28 +23,34 @@ $package = Get-Content -Raw -LiteralPath $PackageManifest | ConvertFrom-Json
 $exe = (Get-Item -LiteralPath $package.executable.path).FullName
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
 if ($version -ne $ExpectedVersion -or $version -ne $package.version -or
-    (Get-FileHash -LiteralPath $exe).Hash -ne $package.executable.sha256 -or $package.protocol -ne 10) {
+    (Get-FileHash -LiteralPath $exe).Hash -ne $package.executable.sha256 -or
+    ($ExpectedVersion -in '0.1.0-preview.28','0.1.0-preview.29' -and $package.protocol -ne 10)) {
     throw "Expected the exact packaged $ExpectedVersion executable."
 }
+if ($VlcDirectory) { $VlcDirectory = (Resolve-Path -LiteralPath $VlcDirectory).Path }
 
 if (!$Child) {
     $output = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
     $vars = [ordered]@{
         PackageManifest = $PackageManifest; OutputDirectory = $output; FixtureDirectory = $FixtureDirectory
         ScenarioScript = $ScenarioScript; PriorRelease = $PriorRelease; BaselineRoot = $BaselineRoot
-        Roles = $Roles; Case = $Case; ExpectedVersion = $ExpectedVersion; Child = $true
+        Roles = $Roles; Case = $Case; ExpectedVersion = $ExpectedVersion; Child = $true; Network = $Network
     }
+    if ($VlcDirectory) { $vars.VlcDirectory = $VlcDirectory }
     $requestFile = Join-Path $output 'request.json'
     $vars | ConvertTo-Json | Set-Content -LiteralPath $requestFile -Encoding UTF8
     Add-Type -Path (Join-Path $PSScriptRoot 'IsolatedDesktop.cs')
     $shell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($env:TWINPLAY_ISOLATED_RUNNER) {
+        $shell = (Get-Item -LiteralPath $env:TWINPLAY_ISOLATED_RUNNER).FullName
+    }
     $quote = { param([string]$s) "'" + $s.Replace("'", "''") + "'" }
     $request = & $quote $requestFile
     $trace = & $quote (Join-Path $output 'trace.txt')
     $script = & $quote $PSCommandPath
     $template = @'
 $env:PSModulePath = "$PSHOME\Modules"
-Start-Transcript -Path @@TRACE@@ | Out-Null
+if (!$env:TWINPLAY_ISOLATED_RUNNER) { Start-Transcript -Path @@TRACE@@ | Out-Null }
 try {
     $ErrorActionPreference = 'Stop'
     $request = Get-Content -Raw -LiteralPath @@REQUEST@@ | ConvertFrom-Json
@@ -53,7 +61,7 @@ try {
     Write-Host ($_ | Out-String)
     exit 1
 } finally {
-    Stop-Transcript | Out-Null
+    if (!$env:TWINPLAY_ISOLATED_RUNNER) { Stop-Transcript | Out-Null }
 }
 '@
     $runner = $template.Replace('@@TRACE@@',$trace).Replace('@@REQUEST@@',$request).Replace('@@SCRIPT@@',$script)
@@ -88,19 +96,26 @@ try {
 }
 
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$network = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-    Where-Object { $_.OperationalStatus -eq 'Up' -and ($_.Name -eq 'Radmin VPN' -or $_.Description -like '*Radmin VPN*') } |
-    ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
-    Where-Object { $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $_.Address.GetAddressBytes()[0] -eq 26 })
-if (!$network) { throw 'No active Radmin IPv4 for the same-machine room tests.' }
-$address = $network[0].Address
-$reservation = [Net.Sockets.TcpListener]::new($address, 0)
-try { $reservation.Start(); $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
+$address = $null
+$port = $null
+if ($Network -eq 'Radmin') {
+    $interfaces = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+        Where-Object { $_.OperationalStatus -eq 'Up' -and ($_.Name -eq 'Radmin VPN' -or $_.Description -like '*Radmin VPN*') } |
+        ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
+        Where-Object { $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $_.Address.GetAddressBytes()[0] -eq 26 })
+    if (!$interfaces) { throw 'No active Radmin IPv4 for the same-machine room tests.' }
+    $address = $interfaces[0].Address.ToString()
+    $reservation = [Net.Sockets.TcpListener]::new($interfaces[0].Address, 0)
+    try { $reservation.Start(); $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
+} elseif ($Network -eq 'RoomCode' -and $Roles.Count -gt 1) {
+    $reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try { $reservation.Start(); $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
+}
 $logs = (New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'logs')).FullName
 $SessionFile = Join-Path $OutputDirectory 'sessions.json'
 $record = [ordered]@{
     version=$version; exe=$exe; exeSha256=$package.executable.sha256
-    address=$address.ToString(); port=$port; logDirectory=$logs
+    address=$address; port=$port; logDirectory=$logs
     processes=[ordered]@{}
 }
 
@@ -135,11 +150,13 @@ function Start-Preview28Role([string]$Role, [string]$Executable = $exe) {
     $start.FileName = $appFile
     $start.WorkingDirectory = Split-Path -Parent $appFile
     $start.UseShellExecute = $false
-    $start.EnvironmentVariables['TWINPLAY_ROOM_PORT'] = [string]$port
+    if ($port) { $start.EnvironmentVariables['TWINPLAY_ROOM_PORT'] = [string]$port }
     $start.EnvironmentVariables['TWINPLAY_LOG_DIR'] = $logs
     $start.EnvironmentVariables['TWINPLAY_PLAYLIST_DATA'] = Join-Path $profile 'playlist'
     $start.EnvironmentVariables['TWINPLAY_WEBVIEW_DATA'] = Join-Path $profile 'webview'
-    $start.EnvironmentVariables.Remove('TWINPLAY_VLC_HOME')
+    if ($VlcDirectory) {
+        $start.EnvironmentVariables['TWINPLAY_VLC_HOME'] = $VlcDirectory
+    } else { $start.EnvironmentVariables.Remove('TWINPLAY_VLC_HOME') }
     $process = [Diagnostics.Process]::Start($start)
     $record.processes[$Role] = [ordered]@{
         id=$process.Id; startTicks=$process.StartTime.ToUniversalTime().Ticks.ToString()
@@ -158,7 +175,7 @@ function Start-Preview28Role([string]$Role, [string]$Executable = $exe) {
 
 $result = [ordered]@{
     scenario=(Split-Path -Leaf $ScenarioScript); case=$Case; executable=$exe; sha256=$record.exeSha256
-    fixtureDirectory=$FixtureDirectory; network='same-machine Radmin IPv4'; port=$port
+    fixtureDirectory=$FixtureDirectory; network=$Network; port=$port
     checks=[Collections.Generic.List[object]]::new(); passed=$false
 }
 try {

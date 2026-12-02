@@ -16,6 +16,13 @@ function WindowFor([string]$Role) {
         Where-Object { $_.Current.Name -eq 'TwinPlay' -and (Visible $_) } | Select-Object -First 1
 }
 
+function ChromeFor([string]$Role) {
+    $window = WindowFor $Role
+    if ($window) {
+        $window.FindFirst($desc, [PropertyCondition]::new($uia::NameProperty, 'TwinPlay 播放控件'))
+    }
+}
+
 function Check-28([bool]$Pass, [string]$Message) {
     if (!$Pass) { throw $Message }
 }

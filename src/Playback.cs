@@ -78,7 +78,12 @@ namespace TwinPlay
 
         public PlaybackState PausedAt(double position)
         {
-            return new PlaybackState(Revision + 1, false, position, Now, Slot, EpisodeRun, Timeline,
+            return WithPlayhead(position, false);
+        }
+
+        public PlaybackState WithPlayhead(double position, bool playing)
+        {
+            return new PlaybackState(Revision + 1, playing, position, Now, Slot, EpisodeRun, Timeline,
                 AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
         }
 

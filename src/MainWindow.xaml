@@ -592,38 +592,41 @@
             <ScrollViewer x:Name="RoomSetup" Grid.Row="1" VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled">
               <StackPanel>
-                <Border Background="#11161A" BorderBrush="{StaticResource Line}" BorderThickness="1" Padding="3" CornerRadius="7">
-                  <UniformGrid Columns="2">
-                    <RadioButton x:Name="HostMode" AutomationProperties.AutomationId="HostMode" Content="开房"
-                                 GroupName="RoomMode" IsChecked="True" />
-                    <RadioButton x:Name="JoinMode" AutomationProperties.AutomationId="JoinMode" Content="加入房间"
-                                 GroupName="RoomMode" />
-                  </UniformGrid>
-                </Border>
-                <TextBlock Text="你的昵称" Margin="0,10,0,4" />
+                <TextBlock Text="你的昵称" Margin="0,1,0,4" />
                 <TextBox x:Name="Nickname" AutomationProperties.AutomationId="Nickname"
                          AutomationProperties.Name="你的昵称" MaxLength="32" InputMethod.IsInputMethodEnabled="True" />
-                <StackPanel x:Name="JoinFields" Visibility="Collapsed" Margin="0,9,0,0">
-                  <TextBlock Text="房主的 Radmin 地址" Margin="0,0,0,4" />
-                  <TextBox x:Name="HostAddress" AutomationProperties.AutomationId="HostAddress"
-                           AutomationProperties.Name="房主的 Radmin 地址"
-                           AutomationProperties.HelpText="例如 26.12.34.56" MaxLength="24" />
-                </StackPanel>
-                <Button x:Name="Submit" AutomationProperties.AutomationId="Submit" Content="开房"
+                <Button x:Name="CreateRoom" AutomationProperties.AutomationId="CreateRoom" Content="创建房间"
                         Style="{StaticResource Primary}" HorizontalAlignment="Left" MinWidth="112" Margin="0,10,0,0" />
-                <TextBlock Margin="0,9,0,4" Foreground="{StaticResource Muted}" TextWrapping="Wrap">
-                  <Run Text="本机 Radmin 地址  " /><Run x:Name="LocalAddress" />
-                </TextBlock>
-                <TextBlock x:Name="NetworkHint" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="13" />
+                <Border Background="{StaticResource Line}" Height="1" Margin="0,14,0,10" />
+                <TextBlock Text="房间号" Margin="0,0,0,4" />
+                <TextBox x:Name="RoomCodeInput" AutomationProperties.AutomationId="RoomCodeInput"
+                         AutomationProperties.Name="房间号" AutomationProperties.HelpText="输入或粘贴 8 位数字房间号"
+                         FontFamily="Consolas" MaxLength="64" InputMethod.IsInputMethodEnabled="False" />
+                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                  <Button x:Name="JoinRoom" AutomationProperties.AutomationId="JoinRoom" Content="加入房间"
+                          MinWidth="112" />
+                  <Button x:Name="CancelJoin" AutomationProperties.AutomationId="CancelJoin" Content="取消加入"
+                          Visibility="Collapsed" Margin="8,0,0,0" />
+                </StackPanel>
               </StackPanel>
             </ScrollViewer>
-            <ScrollViewer x:Name="MemberPane" Grid.Row="1" Visibility="Collapsed"
+            <ScrollViewer x:Name="MemberPane" AutomationProperties.AutomationId="Members"
+                          AutomationProperties.Name="房间成员" Grid.Row="1" Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <ItemsControl x:Name="Members" AutomationProperties.AutomationId="Members" AutomationProperties.Name="房间成员">
+              <ItemsControl x:Name="Members">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
-                    <Border Background="#22282E" BorderBrush="#333D46" BorderThickness="1" CornerRadius="6"
-                            Margin="0,0,0,6" Padding="8,4,5,6">
+                    <GroupBox Background="#22282E" BorderBrush="#333D46" BorderThickness="1"
+                              Margin="0,0,0,6" Padding="8,4,5,6"
+                              AutomationProperties.AutomationId="MemberCard" AutomationProperties.Name="{Binding Name}">
+                      <GroupBox.Template>
+                        <ControlTemplate TargetType="GroupBox">
+                          <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                  BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" CornerRadius="6">
+                            <ContentPresenter />
+                          </Border>
+                        </ControlTemplate>
+                      </GroupBox.Template>
                       <Grid>
                         <Grid.ColumnDefinitions>
                           <ColumnDefinition Width="*" />
@@ -651,11 +654,16 @@
                                 AutomationProperties.Name="{Binding MoreLabel}" ToolTip="更多操作"
                                 Visibility="{Binding PermissionVisibility}" Style="{StaticResource CinemaButton}"
                                 MinHeight="29" MinWidth="26" Padding="3,0" FontSize="16" />
-                        <TextBlock Grid.Row="1" Grid.ColumnSpan="5" Text="{Binding SourceLabel}"
-                                   AutomationProperties.AutomationId="MemberSource" Foreground="#DAE6E2" FontSize="12"
-                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding SourceLabel}" Margin="0,0,3,0" />
+                        <DockPanel Grid.Row="1" Grid.ColumnSpan="5">
+                          <TextBlock DockPanel.Dock="Right" Text="{Binding Connection}"
+                                     AutomationProperties.AutomationId="MemberConnection" Foreground="{StaticResource Muted}"
+                                     FontSize="12" Margin="6,0,3,0" />
+                          <TextBlock Text="{Binding SourceLabel}" AutomationProperties.AutomationId="MemberSource"
+                                     Foreground="#DAE6E2" FontSize="12" TextTrimming="CharacterEllipsis"
+                                     ToolTip="{Binding SourceLabel}" Margin="0,0,3,0" />
+                        </DockPanel>
                       </Grid>
-                    </Border>
+                    </GroupBox>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
@@ -822,11 +830,11 @@
                        TextWrapping="Wrap" AutomationProperties.AutomationId="EpisodeNotice" />
             <StackPanel x:Name="RoomDetails" Grid.Row="2" Margin="0,10,0,0" Visibility="Collapsed">
               <TextBlock x:Name="RoomState" AutomationProperties.AutomationId="RoomState" Foreground="#A5D6C1"
-                         FontSize="13" Margin="2,0,0,5" />
-              <TextBox x:Name="RoomAddress" AutomationProperties.Name="房主的 Radmin 地址" IsReadOnly="True"
+                         FontSize="13" Margin="2,0,0,5" TextWrapping="Wrap" />
+              <TextBox x:Name="RoomCode" AutomationProperties.AutomationId="RoomCode" AutomationProperties.Name="房间号" IsReadOnly="True"
                        FontFamily="Consolas" FontSize="15" MinHeight="32" />
               <UniformGrid Columns="2" Margin="0,7,0,0">
-                <Button x:Name="CopyAddress" AutomationProperties.AutomationId="CopyAddress" Content="复制地址" Margin="0,0,3,0"
+                <Button x:Name="CopyRoomCode" AutomationProperties.AutomationId="CopyRoomCode" Content="复制房间号" Margin="0,0,3,0"
                         MinWidth="0" Padding="0" FontSize="13" />
                 <Button x:Name="ExitRoom" AutomationProperties.AutomationId="ExitRoom" Content="解散房间" Margin="3,0,0,0"
                         MinWidth="0" Padding="0" FontSize="13" Foreground="#F2C4BE" />

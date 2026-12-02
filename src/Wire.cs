@@ -11,7 +11,8 @@ namespace TwinPlay
         PlaybackRequest, PlaybackState, ClockRequest, ClockReply, MemberLatencies,
         EpisodePlaylist, VideoEnded, ComparisonHeader, ComparisonChunk,
         AlignmentSource, AlignmentRequest, AlignmentCancel, AlignmentStatus,
-        JoinedPlaylist, PlaylistRequest, PlaylistReply
+        JoinedPlaylist, PlaylistRequest, PlaylistReply,
+        RelayHello, RelayResumed, RelayRoster, ResumeRejected, RoomHello, RoomRoster
     }
 
     internal static class Wire
@@ -85,6 +86,18 @@ namespace TwinPlay
             });
         }
 
+        public static byte[] RelayHello(Guid id, string name, Guid credential, bool resume, bool withPath = false)
+        {
+            return Encode(withPath ? Message.RoomHello : Message.RelayHello, output =>
+            {
+                output.Write(Version);
+                output.Write(id.ToByteArray());
+                output.Write(name);
+                output.Write(credential.ToByteArray());
+                output.Write(resume);
+            });
+        }
+
         public static bool IsCompatible(BinaryReader input)
         {
             return input.ReadInt32() == Version;
@@ -95,9 +108,9 @@ namespace TwinPlay
             return new Guid(input.ReadBytes(16));
         }
 
-        public static byte[] Roster(Member[] members)
+        public static byte[] Roster(Member[] members, bool relay = false, bool withPath = false)
         {
-            return Encode(Message.Roster, output =>
+            return Encode(withPath ? Message.RoomRoster : relay ? Message.RelayRoster : Message.Roster, output =>
             {
                 output.Write((byte)members.Length);
                 foreach (var member in members)
@@ -108,11 +121,15 @@ namespace TwinPlay
                     output.Write(member.CanControlPlayback);
                     output.Write(member.CanSharePlaylist);
                     member.CurrentSource.Write(output);
+                    if (relay || withPath)
+                        output.Write(member.IsReconnecting);
+                    if (withPath)
+                        output.Write((byte)member.Path);
                 }
             });
         }
 
-        public static Member[] ReadRoster(BinaryReader input, Guid self)
+        public static Member[] ReadRoster(BinaryReader input, Guid self, bool relay = false, bool withPath = false)
         {
             int count = input.ReadByte();
             if (count < 2 || count > Room.Capacity)
@@ -132,7 +149,13 @@ namespace TwinPlay
                 var current = EpisodeReference.Read(input);
                 if (current.IsShareable && !canShare)
                     throw new InvalidDataException("Invalid current source.");
-                members[i] = new Member(id, name, isHost, canControl, current, canShare);
+                bool reconnecting = (relay || withPath) && input.ReadBoolean();
+                if (reconnecting && (isHost || id == self))
+                    throw new InvalidDataException("Invalid reconnecting member.");
+                var path = withPath ? (RoomPath)input.ReadByte() : RoomPath.Unknown;
+                if (withPath && (isHost ? path != RoomPath.Host : path < RoomPath.Loopback || path > RoomPath.Relay))
+                    throw new InvalidDataException("Invalid member path.");
+                members[i] = new Member(id, name, isHost, canControl, current, canShare, reconnecting, path);
             }
             if (!ids.Contains(self))
                 throw new InvalidDataException("Guest missing from roster.");

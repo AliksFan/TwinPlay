@@ -1,0 +1,5 @@
+# Save a local copy as TwinPlay.relay.conf beside TwinPlay.exe.
+host=relay.example.invalid
+port=49443
+# For a privately distributed certificate, supply the leaf DER SHA-256 as 64 hex digits.
+# cert-sha256=

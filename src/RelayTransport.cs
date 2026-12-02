@@ -1,0 +1,754 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace TwinPlay
+{
+    internal enum RelayFailure
+    {
+        InvalidInvitation, Configuration, Network, Identity, Unavailable, Busy, Protocol, Ended, InvalidRoomCode
+    }
+
+    internal sealed class RelayTransportException : IOException
+    {
+        public readonly RelayFailure Failure;
+
+        public bool Retryable
+        {
+            get { return Failure == RelayFailure.Network || Failure == RelayFailure.Unavailable || Failure == RelayFailure.Busy; }
+        }
+
+        public RelayTransportException(RelayFailure failure, string message) : base(message)
+        {
+            Failure = failure;
+        }
+    }
+
+    internal sealed class RelayRoomInfo
+    {
+        public string Invitation { get; private set; }
+        public byte[] DirectDescriptor { get; private set; }
+
+        internal RelayRoomInfo(string invitation, byte[] directDescriptor)
+        {
+            Invitation = invitation;
+            DirectDescriptor = directDescriptor;
+        }
+    }
+
+    internal static class RelayTransport
+    {
+        private const string Prefix = "TPR1.";
+
+        public static bool IsInvitation(string value)
+        {
+            return value != null && value.Trim().StartsWith(Prefix, StringComparison.Ordinal);
+        }
+
+        public static Stream Connect(string invitation)
+        {
+            var credentials = Parse(invitation);
+            var endpoint = RelayEndpoint.Load();
+            var connection = new RelayConnection(endpoint);
+            try
+            {
+                connection.Connect(RelayProtocol.Join, credentials);
+                return connection;
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
+        }
+
+        public static RelayRoomInfo ResolveRoomCode(string code)
+        {
+            var digits = new StringBuilder(RelayProtocol.CodeSize);
+            foreach (char character in code ?? "")
+            {
+                if (char.IsWhiteSpace(character))
+                    continue;
+                if (character < '0' || character > '9' || digits.Length == RelayProtocol.CodeSize)
+                    throw InvalidRoomCode();
+                digits.Append(character);
+            }
+            if (digits.Length != RelayProtocol.CodeSize)
+                throw InvalidRoomCode();
+
+            using (var connection = new RelayConnection(RelayEndpoint.Load()))
+            {
+                try
+                {
+                    connection.Connect(RelayProtocol.ResolveCode, Encoding.ASCII.GetBytes(digits.ToString()));
+                }
+                catch (RelayTransportException error)
+                {
+                    if (error.Failure != RelayFailure.Unavailable)
+                        throw;
+                    throw new RelayTransportException(RelayFailure.Unavailable, "房间暂时不可用，请核对房间号或稍后重试。");
+                }
+                var roomId = connection.ReadDirectoryBytes(RelayProtocol.TokenSize);
+                var guestToken = connection.ReadDirectoryBytes(RelayProtocol.TokenSize);
+                var length = connection.ReadDirectoryBytes(2);
+                int size = (length[0] << 8) | length[1];
+                if (size > RelayProtocol.MaxDescriptorSize)
+                    throw new RelayTransportException(RelayFailure.Protocol, "云目录返回的线路信息过长。");
+                return new RelayRoomInfo(InvitationFor(roomId, guestToken), connection.ReadDirectoryBytes(size));
+            }
+        }
+
+        private static RelayTransportException InvalidRoomCode()
+        {
+            return new RelayTransportException(RelayFailure.InvalidRoomCode, "请输入 8 位数字房间号。");
+        }
+
+        internal static string InvitationFor(byte[] roomId, byte[] guestToken)
+        {
+            var credentials = new byte[2 * RelayProtocol.TokenSize];
+            Buffer.BlockCopy(roomId, 0, credentials, 0, roomId.Length);
+            Buffer.BlockCopy(guestToken, 0, credentials, roomId.Length, guestToken.Length);
+            return Prefix + Encode(credentials);
+        }
+
+        private static string Encode(byte[] credentials)
+        {
+            return Convert.ToBase64String(credentials).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
+        private static byte[] Parse(string invitation)
+        {
+            if (IsInvitation(invitation))
+            {
+                var encoded = invitation.Trim().Substring(Prefix.Length);
+                if (encoded.Length == 86)
+                {
+                    try
+                    {
+                        var credentials = Convert.FromBase64String(encoded.Replace('-', '+').Replace('_', '/') + "==");
+                        if (credentials.Length == 2 * RelayProtocol.TokenSize && Encode(credentials) == encoded)
+                            return credentials;
+                    }
+                    catch (FormatException) { }
+                }
+            }
+            throw new RelayTransportException(RelayFailure.InvalidInvitation, "云中转邀请格式不正确，请重新复制完整邀请。");
+        }
+    }
+
+    internal sealed class RelayHostTransport : IDisposable
+    {
+        private readonly object gate = new object();
+        private readonly HashSet<RelayConnection> connections = new HashSet<RelayConnection>();
+        private readonly RelayEndpoint endpoint;
+        private readonly Action<Stream> accept;
+        private readonly Action<string> status;
+        private readonly Func<byte[]> describeDirect;
+        private readonly byte[] hostToken = RelayProtocol.RandomToken();
+        private readonly byte[] guestToken = RelayProtocol.RandomToken();
+        private RelayConnection control;
+        private bool disposed;
+
+        public string Invitation { get; private set; }
+        public string RoomCode { get; private set; }
+
+        private RelayHostTransport(RelayEndpoint endpoint, Action<Stream> accept, Action<string> status,
+            Func<byte[]> describeDirect)
+        {
+            this.endpoint = endpoint;
+            this.accept = accept;
+            this.status = status;
+            this.describeDirect = describeDirect;
+            Invitation = RelayTransport.InvitationFor(RelayProtocol.Digest(hostToken), guestToken);
+        }
+
+        public static RelayHostTransport Open(Action<Stream> accept, Action<string> status)
+        {
+            return OpenCore(accept, status, null);
+        }
+
+        public static RelayHostTransport OpenWithRoomCode(Action<Stream> accept, Action<string> status,
+            Func<byte[]> describeDirect)
+        {
+            if (describeDirect == null)
+                throw new ArgumentNullException("describeDirect");
+            return OpenCore(accept, status, describeDirect);
+        }
+
+        private static RelayHostTransport OpenCore(Action<Stream> accept, Action<string> status, Func<byte[]> describeDirect)
+        {
+            if (accept == null)
+                throw new ArgumentNullException("accept");
+            var host = new RelayHostTransport(RelayEndpoint.Load(), accept, status, describeDirect);
+            try
+            {
+                var initial = host.Register();
+                StartWorker(() => host.Run(initial));
+                return host;
+            }
+            catch
+            {
+                host.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            RelayConnection[] owned;
+            RelayConnection registered;
+            string code;
+            lock (gate)
+            {
+                if (disposed)
+                    return;
+                disposed = true;
+                registered = control;
+                code = RoomCode;
+                control = null;
+                owned = new RelayConnection[connections.Count];
+                connections.CopyTo(owned);
+                connections.Clear();
+                Monitor.PulseAll(gate);
+            }
+            if (registered != null)
+                registered.TryEndRoom();
+            foreach (var connection in owned)
+                connection.Dispose();
+            if (code != null)
+                StartWorker(() => RevokeCode(code));
+        }
+
+        private void RevokeCode(string code)
+        {
+            var digits = Encoding.ASCII.GetBytes(code);
+            // END on the control stream is the fast path. The separate request also
+            // handles a control disconnect or re-registration racing with Dispose.
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    using (var connection = new RelayConnection(endpoint))
+                        connection.Connect(RelayProtocol.RevokeCode, hostToken, guestToken, digits);
+                    return;
+                }
+                catch (RelayTransportException error)
+                {
+                    if (!error.Retryable)
+                        return;
+                }
+                if (attempt < 2)
+                    Thread.Sleep(500 * (attempt + 1));
+            }
+        }
+
+        private RelayConnection Register()
+        {
+            var connection = Track();
+            try
+            {
+                string code = null;
+                if (describeDirect == null)
+                    connection.Connect(RelayProtocol.Register, hostToken, guestToken);
+                else
+                    code = RegisterCode(connection);
+                connection.ReadTimeout = 12000;
+                lock (gate)
+                {
+                    if (disposed)
+                        throw new ObjectDisposedException("RelayHostTransport");
+                    if (RoomCode == null)
+                        RoomCode = code;
+                    control = connection;
+                    return connection;
+                }
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
+        }
+
+        private string RegisterCode(RelayConnection connection)
+        {
+            var descriptor = describeDirect() ?? new byte[0];
+            if (descriptor.Length > RelayProtocol.MaxDescriptorSize)
+                throw new RelayTransportException(RelayFailure.Protocol, "房间的线路信息超过云目录限制。");
+            var length = new[] { (byte)(descriptor.Length >> 8), (byte)descriptor.Length };
+            var expected = RoomCode == null ? new byte[RelayProtocol.CodeSize] : Encoding.ASCII.GetBytes(RoomCode);
+            try
+            {
+                connection.Connect(RelayProtocol.RegisterCode, hostToken, guestToken, expected, length, descriptor);
+            }
+            catch (RelayTransportException error)
+            {
+                if (RoomCode == null || error.Failure != RelayFailure.Protocol)
+                    throw;
+                // A known room keeps its ID if the service temporarily rolls back to an older protocol.
+                throw new RelayTransportException(RelayFailure.Unavailable, "云目录暂时无法恢复原房间号。");
+            }
+            var response = connection.ReadDirectoryBytes(RelayProtocol.CodeSize);
+            foreach (byte digit in response)
+                if (digit < '0' || digit > '9')
+                    throw new RelayTransportException(RelayFailure.Protocol, "云目录返回的房间号格式不正确。");
+            string code = Encoding.ASCII.GetString(response);
+            if (RoomCode != null && code != RoomCode)
+                throw new RelayTransportException(RelayFailure.Protocol, "云目录返回的房间号已变更。");
+            return code;
+        }
+
+        private void Run(RelayConnection current)
+        {
+            while (true)
+            {
+                try
+                {
+                    ReceiveOffers(current);
+                }
+                catch (Exception error)
+                {
+                    if (!RelayProtocol.IsConnectionError(error))
+                        throw;
+                }
+                finally
+                {
+                    current.Dispose();
+                }
+
+                if (IsDisposed())
+                    return;
+                Report("云中转连接中断，正在重新连接…");
+                int delay = 500;
+                while (WaitForRetry(delay))
+                {
+                    try
+                    {
+                        current = Register();
+                        break;
+                    }
+                    catch (RelayTransportException error)
+                    {
+                        if (!error.Retryable)
+                        {
+                            Report(error.Message);
+                            return;
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        if (!RelayProtocol.IsConnectionError(error))
+                            throw;
+                    }
+                    delay = Math.Min(5000, delay * 2);
+                }
+                if (IsDisposed())
+                    return;
+                Report("云中转已重新连接。");
+            }
+        }
+
+        private void ReceiveOffers(RelayConnection current)
+        {
+            while (!IsDisposed())
+            {
+                int command = current.ReadByte();
+                var token = new byte[RelayProtocol.OfferSize];
+                RelayProtocol.ReadExactly(current, token);
+                if (command == RelayProtocol.Pulse)
+                    current.SendPong();
+                else if (command == RelayProtocol.Offer)
+                    StartWorker(() => Accept(token));
+                else
+                    throw new InvalidDataException("Unknown relay control command.");
+            }
+        }
+
+        private void Accept(byte[] token)
+        {
+            RelayConnection connection = null;
+            bool handedOff = false;
+            try
+            {
+                connection = Track();
+                connection.Connect(RelayProtocol.Pair, hostToken, token);
+                if (IsDisposed())
+                    return;
+                accept(connection);
+                handedOff = true;
+            }
+            catch (Exception error)
+            {
+                if (!RelayProtocol.IsConnectionError(error))
+                    throw;
+            }
+            finally
+            {
+                if (!handedOff && connection != null)
+                    connection.Dispose();
+            }
+        }
+
+        private RelayConnection Track()
+        {
+            lock (gate)
+            {
+                if (disposed)
+                    throw new ObjectDisposedException("RelayHostTransport");
+                var connection = new RelayConnection(endpoint, Untrack);
+                connections.Add(connection);
+                return connection;
+            }
+        }
+
+        private void Untrack(RelayConnection connection)
+        {
+            lock (gate)
+            {
+                if (control == connection)
+                    control = null;
+                connections.Remove(connection);
+            }
+        }
+
+        private bool IsDisposed()
+        {
+            lock (gate)
+                return disposed;
+        }
+
+        private bool WaitForRetry(int delay)
+        {
+            lock (gate)
+            {
+                if (!disposed)
+                    Monitor.Wait(gate, delay);
+                return !disposed;
+            }
+        }
+
+        private void Report(string message)
+        {
+            if (status != null && !IsDisposed())
+                status(message);
+        }
+
+        private static void StartWorker(ThreadStart action)
+        {
+            new Thread(action) { IsBackground = true }.Start();
+        }
+    }
+
+    internal static class RelayProtocol
+    {
+        public const byte Register = 1, Join = 2, Pair = 3, RegisterCode = 4, ResolveCode = 5, RevokeCode = 6;
+        public const byte Pulse = 1, Offer = 2, Pong = 3, End = 4;
+        public const int TokenSize = 32, OfferSize = 16;
+        public const int CodeSize = 8, MaxDescriptorSize = 4096;
+
+        public static byte[] RandomToken()
+        {
+            var token = new byte[TokenSize];
+            using (var random = RandomNumberGenerator.Create())
+                random.GetBytes(token);
+            return token;
+        }
+
+        public static byte[] Digest(byte[] data)
+        {
+            using (var sha = SHA256.Create())
+                return sha.ComputeHash(data);
+        }
+
+        public static void ReadExactly(Stream stream, byte[] buffer)
+        {
+            int offset = 0;
+            while (offset < buffer.Length)
+            {
+                int count = stream.Read(buffer, offset, buffer.Length - offset);
+                if (count == 0)
+                    throw new EndOfStreamException();
+                offset += count;
+            }
+        }
+
+        public static void CheckReply(int reply)
+        {
+            switch (reply)
+            {
+                case 0: return;
+                case -1: throw new RelayTransportException(RelayFailure.Network, "云中转在连接完成前断开了。");
+                case 1: throw new RelayTransportException(RelayFailure.Unavailable, "云房间暂时不可用，请检查邀请或稍后重试。");
+                case 2: throw new RelayTransportException(RelayFailure.Busy, "云中转或房间连接已满，请稍后重试。");
+                case 4: throw new RelayTransportException(RelayFailure.Ended, "房主已关闭这个云房间。");
+                default: throw new RelayTransportException(RelayFailure.Protocol, "云中转拒绝了请求，请核对客户端和服务版本。");
+            }
+        }
+
+        public static bool IsConnectionError(Exception error)
+        {
+            return error is IOException || error is SocketException || error is InvalidOperationException;
+        }
+    }
+
+    internal sealed class RelayConnection : Stream
+    {
+        private const int ConnectTimeout = 5000;
+        private readonly RelayEndpoint endpoint;
+        private readonly TcpClient client;
+        private readonly Action<RelayConnection> closed;
+        private readonly object controlWrite = new object();
+        private readonly object streamLifetime = new object();
+        private SslStream stream;
+        private int disposed;
+
+        public RelayConnection(RelayEndpoint endpoint, Action<RelayConnection> closed = null)
+        {
+            this.endpoint = endpoint;
+            this.closed = closed;
+            IPAddress address;
+            client = IPAddress.TryParse(endpoint.Host, out address) ? new TcpClient(address.AddressFamily) : new TcpClient();
+        }
+
+        public void Connect(byte command, params byte[][] fields)
+        {
+            try
+            {
+                WaitForHandshake(client.ConnectAsync(endpoint.Host, endpoint.Port));
+                client.NoDelay = true;
+                client.ReceiveTimeout = 8000;
+                client.SendTimeout = 2500;
+                var tls = new SslStream(client.GetStream(), false, endpoint.Verify);
+                lock (streamLifetime)
+                {
+                    if (disposed != 0)
+                    {
+                        tls.Dispose();
+                        throw new ObjectDisposedException("RelayConnection");
+                    }
+                    stream = tls;
+                }
+                WaitForHandshake(tls.AuthenticateAsClientAsync(endpoint.Host, null, SslProtocols.Tls12, endpoint.CheckRevocation));
+
+                using (var request = new MemoryStream())
+                {
+                    request.Write(new byte[] { (byte)'T', (byte)'P', (byte)'R', (byte)'1', command }, 0, 5);
+                    foreach (var field in fields)
+                        request.Write(field, 0, field.Length);
+                    var data = request.ToArray();
+                    tls.Write(data, 0, data.Length);
+                }
+                RelayProtocol.CheckReply(tls.ReadByte());
+            }
+            catch (AuthenticationException)
+            {
+                throw new RelayTransportException(RelayFailure.Identity, "无法验证云中转服务的 TLS 身份，请核对本机中转配置。");
+            }
+            catch (RelayTransportException) { throw; }
+            catch (Exception error)
+            {
+                if (!RelayProtocol.IsConnectionError(error))
+                    throw;
+                throw new RelayTransportException(RelayFailure.Network, "无法连接云中转服务，请检查网络后重试。");
+            }
+        }
+
+        private static void WaitForHandshake(Task operation)
+        {
+            if (Task.WaitAny(new[] { operation }, ConnectTimeout) < 0)
+                throw new RelayTransportException(RelayFailure.Network, "连接云中转服务超时。");
+            operation.GetAwaiter().GetResult();
+        }
+
+        public void SendPong()
+        {
+            lock (controlWrite)
+                WriteByte(RelayProtocol.Pong);
+        }
+
+        public byte[] ReadDirectoryBytes(int size)
+        {
+            var bytes = new byte[size];
+            try
+            {
+                RelayProtocol.ReadExactly(this, bytes);
+                return bytes;
+            }
+            catch (IOException)
+            {
+                throw new RelayTransportException(RelayFailure.Network, "读取云目录响应时连接中断，请稍后重试。");
+            }
+        }
+
+        public void TryEndRoom()
+        {
+            if (!Monitor.TryEnter(controlWrite, 150))
+                return;
+            try
+            {
+                WriteTimeout = 500;
+                WriteByte(RelayProtocol.End);
+            }
+            catch (Exception error)
+            {
+                if (!RelayProtocol.IsConnectionError(error))
+                    throw;
+            }
+            finally
+            {
+                Monitor.Exit(controlWrite);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                try
+                {
+                    client.Close();
+                    SslStream active;
+                    lock (streamLifetime)
+                        active = stream;
+                    if (active != null)
+                        active.Dispose();
+                }
+                finally
+                {
+                    if (closed != null)
+                        closed(this);
+                }
+            }
+            base.Dispose(disposing);
+        }
+
+        public override bool CanRead { get { return Volatile.Read(ref disposed) == 0; } }
+        public override bool CanWrite { get { return Volatile.Read(ref disposed) == 0; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanTimeout { get { return true; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override int ReadTimeout { get { return stream.ReadTimeout; } set { stream.ReadTimeout = value; } }
+        public override int WriteTimeout { get { return stream.WriteTimeout; } set { stream.WriteTimeout = value; } }
+        public override void Flush() { stream.Flush(); }
+        public override int Read(byte[] buffer, int offset, int count) { return stream.Read(buffer, offset, count); }
+        public override void Write(byte[] buffer, int offset, int count) { stream.Write(buffer, offset, count); }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+    }
+
+    internal sealed class RelayEndpoint
+    {
+        public readonly string Host;
+        public readonly int Port;
+        private readonly byte[] pin;
+
+        private RelayEndpoint(string host, int port, byte[] pin)
+        {
+            Host = host;
+            Port = port;
+            this.pin = pin;
+        }
+
+        public bool CheckRevocation { get { return pin == null; } }
+
+        public static RelayEndpoint Load()
+        {
+            string host = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_HOST");
+            string portValue = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_PORT");
+            string pinValue = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_CERT_SHA256");
+            if (host == null && portValue == null && pinValue == null)
+            {
+                var config = ReadConfiguration();
+                config.TryGetValue("host", out host);
+                config.TryGetValue("port", out portValue);
+                config.TryGetValue("cert-sha256", out pinValue);
+            }
+
+            host = (host ?? "").Trim();
+            if (Uri.CheckHostName(host) == UriHostNameType.Unknown)
+                throw new RelayTransportException(RelayFailure.Configuration, "请在程序旁的 TwinPlay.relay.conf 中配置有效的云中转主机名。");
+            int port = 443;
+            if (portValue != null && (!int.TryParse(portValue.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
+                port < 1 || port > 65535))
+                throw new RelayTransportException(RelayFailure.Configuration, "云中转端口配置无效。");
+            return new RelayEndpoint(host, port, pinValue == null ? null : ParsePin(pinValue.Trim()));
+        }
+
+        private static Dictionary<string, string> ReadConfiguration()
+        {
+            var config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TwinPlay.relay.conf");
+            try
+            {
+                foreach (var line in File.ReadLines(path))
+                {
+                    var entry = line.Trim();
+                    if (entry.Length == 0 || entry.StartsWith("#", StringComparison.Ordinal))
+                        continue;
+                    var fields = entry.Split(new[] { '=' }, 2);
+                    var key = fields[0].Trim().ToLowerInvariant();
+                    if (fields.Length != 2 || config.ContainsKey(key) ||
+                        (key != "host" && key != "port" && key != "cert-sha256"))
+                        throw new RelayTransportException(RelayFailure.Configuration, "TwinPlay.relay.conf 的配置项无效或重复。");
+                    config.Add(key, fields[1].Trim());
+                }
+            }
+            catch (FileNotFoundException) { }
+            catch (RelayTransportException) { throw; }
+            catch (Exception error)
+            {
+                if (!(error is IOException) && !(error is UnauthorizedAccessException))
+                    throw;
+                throw new RelayTransportException(RelayFailure.Configuration, "无法读取 TwinPlay.relay.conf。");
+            }
+            return config;
+        }
+
+        private static byte[] ParsePin(string value)
+        {
+            var bytes = new byte[RelayProtocol.TokenSize];
+            if (value.Length == 2 * bytes.Length)
+            {
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    if (!Uri.IsHexDigit(value[2 * i]) || !Uri.IsHexDigit(value[2 * i + 1]))
+                        break;
+                    bytes[i] = byte.Parse(value.Substring(2 * i, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    if (i == bytes.Length - 1)
+                        return bytes;
+                }
+            }
+            throw new RelayTransportException(RelayFailure.Configuration, "云中转证书指纹必须为 64 位十六进制 SHA-256。");
+        }
+
+        public bool Verify(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)
+        {
+            if (pin == null)
+                return errors == SslPolicyErrors.None;
+            if (certificate == null)
+                return false;
+            using (var leaf = new X509Certificate2(certificate))
+            {
+                var now = DateTime.UtcNow;
+                if (now < leaf.NotBefore.ToUniversalTime() || now > leaf.NotAfter.ToUniversalTime())
+                    return false;
+                var digest = RelayProtocol.Digest(leaf.RawData);
+                int difference = 0;
+                for (int i = 0; i < pin.Length; i++)
+                    difference |= pin[i] ^ digest[i];
+                return difference == 0;
+            }
+        }
+    }
+}

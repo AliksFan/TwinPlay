@@ -2,10 +2,9 @@ using System;
 using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
-using System.Net;
-using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -13,17 +12,16 @@ using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Documents;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Threading;
 
 [assembly: AssemblyTitle("TwinPlay")]
 [assembly: AssemblyProduct("TwinPlay")]
-[assembly: AssemblyDescription("TwinPlay 本地和 B 站分集同步试用版")]
-[assembly: AssemblyVersion("0.1.0.29")]
-[assembly: AssemblyFileVersion("0.1.0.29")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.29")]
+[assembly: AssemblyDescription("TwinPlay 本地和 B 站分集同步")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyInformationalVersion("0.1.0")]
 
 namespace TwinPlay
 {
@@ -53,15 +51,16 @@ namespace TwinPlay
 
     internal sealed class WindowController
     {
+        private const string GuestReconnectingMessage = "与房主的连接已中断，正在重连。本机维持当前播放状态。";
         private static readonly Brush Muted = BrushFrom("#AFBAC4");
         private static readonly Brush Error = BrushFrom("#F2C4BE");
         private readonly Guid id = Guid.NewGuid();
         private readonly Window window;
-        private readonly RadioButton hostMode;
-        private readonly RadioButton joinMode;
         private readonly TextBox nickname;
-        private readonly TextBox address;
-        private readonly Button submit;
+        private readonly TextBox roomCodeInput;
+        private readonly Button createRoom;
+        private readonly Button joinRoom;
+        private readonly Button cancelJoin;
         private readonly Button exit;
         private readonly TextBlock feedback;
         private readonly RoomPlayer player;
@@ -77,7 +76,9 @@ namespace TwinPlay
         private Room solo;
         private Guid pendingPlaylistRequest;
         private Task cleanup;
-        private IPAddress roomAddress;
+        private string roomCode;
+        private bool openingHost;
+        private bool guestReconnecting;
         private bool closing;
         private bool closeReady;
         private bool confirmingRoomExit;
@@ -86,11 +87,11 @@ namespace TwinPlay
         public WindowController(Window window)
         {
             this.window = window;
-            hostMode = Get<RadioButton>("HostMode");
-            joinMode = Get<RadioButton>("JoinMode");
             nickname = Get<TextBox>("Nickname");
-            address = Get<TextBox>("HostAddress");
-            submit = Get<Button>("Submit");
+            roomCodeInput = Get<TextBox>("RoomCodeInput");
+            createRoom = Get<Button>("CreateRoom");
+            joinRoom = Get<Button>("JoinRoom");
+            cancelJoin = Get<Button>("CancelJoin");
             exit = Get<Button>("ExitRoom");
             feedback = Get<TextBlock>("Feedback");
             player = new RoomPlayer(window, RequestPlayback, ReportVideoEnd);
@@ -106,16 +107,16 @@ namespace TwinPlay
             };
             latencyTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             latencyTimer.Tick += delegate { UpdateLatencyLabels(); };
-            window.Closed += delegate { latencyTimer.Stop(); };
+            window.Closed += delegate { closing = true; latencyTimer.Stop(); };
             AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
             AutomationProperties.SetLiveSetting(Get<TextBlock>("RoomFeedbackText"), AutomationLiveSetting.Polite);
+            AutomationProperties.SetLiveSetting(Get<TextBlock>("RoomState"), AutomationLiveSetting.Polite);
 
             nickname.Text = Environment.MachineName;
-            hostMode.Checked += delegate { UpdateSetup(); ShowRoomFeedback(""); };
-            joinMode.Checked += delegate { UpdateSetup(); ShowRoomFeedback(""); };
-            nickname.KeyDown += SubmitOnEnter;
-            address.KeyDown += SubmitOnEnter;
-            submit.Click += delegate { OpenOrJoin(); };
+            roomCodeInput.KeyDown += JoinOnEnter;
+            createRoom.Click += async delegate { await OpenHost(); };
+            joinRoom.Click += delegate { JoinRoom(); };
+            cancelJoin.Click += async delegate { await ExitCurrentRoom("已取消加入房间。"); };
             exit.Click += async delegate
             {
                 if ((host != null || guest != null) && ConfirmRoomExit(closePlayer: false))
@@ -123,14 +124,9 @@ namespace TwinPlay
             };
             BilibiliAccount.Initialize(window, Get<Button>("RoomLogin"), Get<TextBlock>("RoomLoginValue"),
                 manage => player.LoginBilibili(manageAccount: manage), player.CaptureBilibiliAccountRefresh, player.ShowBilibiliIdentity);
-            Get<Button>("CopyAddress").Click += delegate { CopyAddress(); };
+            Get<Button>("CopyRoomCode").Click += delegate { CopyRoomCode(); };
             Get<ItemsControl>("Members").AddHandler(Button.ClickEvent, new RoutedEventHandler(OnMemberAction));
             window.Closing += OnWindowClosing;
-            Get<Button>("ShowMembers").Click += delegate
-            {
-                if (solo != null && episodes.IsRoomPanelOpen)
-                    RefreshAddress();
-            };
             solo = new Room(id, Environment.MachineName, episodes.Playlist);
             player.SetRoomAccess(false, true);
             episodes.SetRoomAccess(false, true);
@@ -167,124 +163,205 @@ namespace TwinPlay
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
 
-        private IPAddress RefreshAddress()
+        private void JoinOnEnter(object sender, KeyEventArgs args)
         {
-            var local = Network.LocalRadminAddress();
-            ((Run)window.FindName("LocalAddress")).Text = local == null ? "未检测到" : local.ToString();
-            Get<TextBlock>("NetworkHint").Text = local == null ? "请在 Radmin VPN 中上线，加入双方约定的私网，再试一次。" :
-                "双方加入同一个 Radmin 私网后，客机填写房主的地址即可加入。";
-            return local;
-        }
-
-        private void UpdateSetup()
-        {
-            bool joining = joinMode.IsChecked == true;
-            Get<StackPanel>("JoinFields").Visibility = joining ? Visibility.Visible : Visibility.Collapsed;
-            submit.Content = joining ? "加入房间" : "开房";
-        }
-
-        private void SubmitOnEnter(object sender, KeyEventArgs args)
-        {
-            if (args.Key == Key.Enter && submit.IsEnabled && submit.IsVisible)
+            if (args.Key == Key.Enter && joinRoom.IsEnabled && joinRoom.IsVisible)
             {
                 args.Handled = true;
-                OpenOrJoin();
+                JoinRoom();
             }
         }
 
-        private void OpenOrJoin()
+        private bool CanStartRoom
         {
-            if (solo == null || guest != null || cleanup != null)
-                return;
+            get { return solo != null && guest == null && cleanup == null && !openingHost; }
+        }
 
+        private bool ReadNickname(out string name)
+        {
+            try { name = Member.ValidateName(nickname.Text); return true; }
+            catch (ArgumentException error)
+            {
+                ShowRoomFeedback(error.Message, true);
+                nickname.Focus();
+                name = null;
+                return false;
+            }
+        }
+
+        private async Task OpenHost()
+        {
             string name;
-            try { name = Member.ValidateName(nickname.Text); }
-            catch (ArgumentException error) { ShowRoomFeedback(error.Message, true); nickname.Focus(); return; }
-
-            var local = RefreshAddress();
-            if (local == null)
-            {
-                ShowRoomFeedback("请先连接 Radmin VPN。", true);
+            if (!CanStartRoom || !ReadNickname(out name))
                 return;
-            }
-
-            if (joinMode.IsChecked != true)
-            {
-                try
-                {
-                    roomAddress = local;
-                    host = new HostSession(local, id, name, episodes.Playlist, solo.Playback,
-                        (session, members) => Dispatch(() => { if (host == session) ShowMembers(members, true); }),
-                        (session, state) => Dispatch(() => { if (host == session) SetPlaybackState(state); }),
-                        (session, latencies) => Dispatch(() => { if (host == session) SetLatencies(latencies); }),
-                        (session, job) => Dispatch(() => { if (host == session) alignmentCapture.Run(session, job); }));
-                    EnterRoom(true, true);
-                    UpdateLatencyLabels(1);
-                    if (player.AlignmentIdentity != null)
-                        host.SetAlignmentSource(player.AlignmentIdentity);
-                }
-                catch (SocketException error)
-                {
-                    RoomLog.Write("HOST_START_FAILED " + error.SocketErrorCode);
-                    string message = error.SocketErrorCode == SocketError.AddressAlreadyInUse ||
-                                     error.SocketErrorCode == SocketError.AccessDenied ?
-                        "无法监听 TCP " + Network.Port + "。请检查是否已开房，或端口被占用。" :
-                        "无法在本机 Radmin 地址上开房。确认 Radmin 已上线后重试。";
-                    ShowRoomFeedback(message, true);
-                }
-                return;
-            }
-
-            try { roomAddress = Network.ParseHostAddress(address.Text); }
-            catch (ArgumentException error) { ShowRoomFeedback(error.Message, true); address.Focus(); return; }
+            openingHost = true;
+            SetFormEnabled(false);
+            createRoom.Content = "创建中…";
+            ShowRoomFeedback("正在获取房间号…");
+            HostSession opened = null;
+            RelayHostTransport relay = null;
+            DirectRoomHost direct = null;
             try
             {
-                guest = new GuestSession(local, roomAddress, id, name,
-                    (session, playlist, members, state) => Dispatch(() =>
+                relay = await Task.Run(() =>
+                {
+                    direct = DirectRoomHost.TryOpen();
+                    try
                     {
-                        if (guest == session && solo != null)
-                            CompleteGuestAdmission(playlist, members, state);
-                    }), (session, members) => Dispatch(() =>
+                        return RelayHostTransport.OpenWithRoomCode(stream =>
+                        {
+                            var session = Volatile.Read(ref opened);
+                            if (session == null)
+                                stream.Dispose();
+                            else
+                                session.AcceptRelay(stream);
+                        }, status => Dispatch(() =>
+                        {
+                            if (opened != null && host == opened)
+                                SetRoomConnectionState(status);
+                        }), () => direct == null ? new byte[0] : direct.Describe());
+                    }
+                    catch
                     {
-                        if (guest == session && solo == null)
-                            ShowMembers(members, false);
-                    }), (session, state) => Dispatch(() =>
-                    {
-                        if (guest == session && solo == null)
-                            SetPlaybackState(state);
-                    }), (session, latencies) => Dispatch(() => { if (guest == session) SetLatencies(latencies); }),
-                    (session, reason) => Dispatch(async () =>
-                    {
-                        if (guest == session)
-                            await ExitCurrentRoom(reason, reason != "房主已结束房间。", guestFinished: true);
-                    }), (session, frame) => Dispatch(() => { if (guest == session) alignment.Receive(frame); }),
-                    (session, source) => Dispatch(() => { if (guest == session) alignment.SetHostSource(source); }),
-                    (session, request, status) => Dispatch(() => { if (guest == session) alignment.Receive(request, status); }),
-                    (session, request, playlist) => Dispatch(() =>
-                    {
-                        if (guest == session && pendingPlaylistRequest == request)
-                            FinishPlaylistCopy(playlist);
-                    }));
+                        if (direct != null)
+                            direct.Dispose();
+                        throw;
+                    }
+                });
             }
-            catch (SocketException error)
+            catch (Exception error)
             {
-                RoomLog.Write("GUEST_START_FAILED " + error.SocketErrorCode);
-                ShowRoomFeedback("无法连接房主。请检查 Radmin VPN 后重试。", true);
+                if (!Network.IsConnectionError(error))
+                    throw;
+                RoomLog.Write("HOST_RELAY_START_FAILED " + error.GetType().Name);
+                if (!closing)
+                {
+                    ShowRoomFeedback("暂时无法获取房间号，请检查网络后重试。", true);
+                }
+            }
+            finally
+            {
+                openingHost = false;
+                if (!closing)
+                    SetFormEnabled(true);
+            }
+            if (relay == null)
+                return;
+            if (closing)
+                Network.StartWorker(() =>
+                {
+                    relay.Dispose();
+                    if (direct != null)
+                        direct.Dispose();
+                });
+            else
+                Volatile.Write(ref opened, StartHost(name, relay, direct));
+        }
+
+        private HostSession StartHost(string name, RelayHostTransport relay, DirectRoomHost direct)
+        {
+            var session = new HostSession(null, id, name, episodes.Playlist, solo.Playback,
+                (sender, members) => Dispatch(() => { if (host == sender) ShowMembers(members, true); }),
+                (sender, state) => Dispatch(() => { if (host == sender) SetPlaybackState(state); }),
+                (sender, latencies) => Dispatch(() => { if (host == sender) SetLatencies(latencies); }),
+                (sender, job) => Dispatch(() => { if (host == sender) alignmentCapture.Run(sender, job); }), relay, direct);
+            host = session;
+            roomCode = relay.RoomCode;
+            EnterRoom(true, true);
+            UpdateLatencyLabels(1);
+            if (player.AlignmentIdentity != null)
+                session.SetAlignmentSource(player.AlignmentIdentity);
+            return session;
+        }
+
+        private void JoinRoom()
+        {
+            string name;
+            if (!CanStartRoom || !ReadNickname(out name))
+                return;
+            try { roomCode = GuestSession.NormalizeRoomCode(roomCodeInput.Text); }
+            catch (ArgumentException error)
+            {
+                ShowRoomFeedback(error.Message, true);
+                roomCodeInput.Focus();
                 return;
             }
+            guest = new GuestSession(null, null, Guid.NewGuid(), name,
+                (session, playlist, members, state) => Dispatch(() =>
+                {
+                    if (guest == session)
+                        CompleteGuestAdmission(playlist, members, state);
+                }), (session, members) => Dispatch(() =>
+                {
+                    if (guest == session && solo == null)
+                        ShowMembers(members, false);
+                }), (session, state) => Dispatch(() =>
+                {
+                    if (guest == session && solo == null)
+                        SetPlaybackState(state);
+                }), (session, latencies) => Dispatch(() => { if (guest == session) SetLatencies(latencies); }),
+                (session, reason) => Dispatch(async () =>
+                {
+                    if (guest == session)
+                        await ExitCurrentRoom(reason, reason != "房主已结束房间。", guestFinished: true);
+                }), (session, frame) => Dispatch(() => { if (guest == session) alignment.Receive(frame); }),
+                (session, source) => Dispatch(() => { if (guest == session) alignment.SetHostSource(source); }),
+                (session, request, status) => Dispatch(() => { if (guest == session) alignment.Receive(request, status); }),
+                (session, request, playlist) => Dispatch(() =>
+                {
+                    if (guest == session && pendingPlaylistRequest == request)
+                        FinishPlaylistCopy(playlist);
+                }), reconnecting: session => Dispatch(() =>
+                {
+                    if (guest == session && solo == null)
+                        ShowGuestReconnecting();
+                }), roomCode: roomCode);
             SetFormEnabled(false);
-            submit.Content = "连接中…";
-            ShowRoomFeedback("正在连接房主 " + roomAddress + "…");
+            joinRoom.Content = "连接中…";
+            cancelJoin.Visibility = Visibility.Visible;
+            ShowRoomFeedback("正在查找房间并连接房主…");
             guest.Start();
         }
 
         private void CompleteGuestAdmission(EpisodePlaylist playlist, Member[] members, PlaybackState state)
         {
-            episodes.ApplyJoinedPlaylist(playlist);
-            RoomLog.Write("GUEST_PLAYLIST_APPLIED length=" + playlist.Length);
-            EnterRoom(false, members.First(member => member.Id == id).CanControlPlayback);
+            if (playlist != null)
+            {
+                episodes.ApplyJoinedPlaylist(playlist);
+                RoomLog.Write("GUEST_PLAYLIST_APPLIED length=" + playlist.Length);
+                EnterRoom(false, members.First(member => member.Id == guest.Id).CanControlPlayback);
+            }
+            else
+            {
+                guestReconnecting = false;
+                memberLatencies = new MemberLatency[0];
+                lastLatencyUpdate = PlaybackState.Now;
+                SetRoomConnectionState("已加入房间");
+                ShowRoomFeedback("");
+                if (Get<TextBlock>("RoomFeedbackText").Text == GuestReconnectingMessage)
+                    ShowFeedback("");
+            }
             ShowMembers(members, false);
             SetPlaybackState(state, joining: true);
+            if (playlist == null)
+                guest.UpdatePlaylist(episodes.Playlist);
+        }
+
+        private void ShowGuestReconnecting()
+        {
+            guestReconnecting = true;
+            player.SetRoomAccess(true, false);
+            episodes.SetRoomAccess(true, false);
+            alignment.SetHostSource(null);
+            SetPlaylistRequest(Guid.Empty);
+            var self = Array.Find(memberRows, row => row.Id == guest.Id);
+            if (self != null)
+                self.SetConnection(self.Path, true);
+            UpdateLatencyLabels();
+            SetRoomConnectionState("正在重连");
+            ShowRoomFeedback(GuestReconnectingMessage);
+            if (!episodes.IsRoomPanelOpen)
+                ShowFeedback(GuestReconnectingMessage);
         }
 
         private void Dispatch(Action callback)
@@ -294,11 +371,16 @@ namespace TwinPlay
 
         private void SetFormEnabled(bool enabled)
         {
-            hostMode.IsEnabled = enabled;
-            joinMode.IsEnabled = enabled;
             nickname.IsEnabled = enabled;
-            address.IsEnabled = enabled;
-            submit.IsEnabled = enabled;
+            roomCodeInput.IsEnabled = enabled;
+            createRoom.IsEnabled = enabled;
+            joinRoom.IsEnabled = enabled;
+            if (enabled)
+            {
+                createRoom.Content = "创建房间";
+                joinRoom.Content = "加入房间";
+                cancelJoin.Visibility = Visibility.Collapsed;
+            }
         }
 
         private void EnterRoom(bool asHost, bool canControl)
@@ -309,8 +391,9 @@ namespace TwinPlay
             alignment.EnterRoom(!asHost);
             lastLatencyUpdate = PlaybackState.Now;
             latencyTimer.Start();
-            Get<TextBlock>("RoomState").Text = asHost ? "房间开放中" : "已加入房间";
-            Get<TextBox>("RoomAddress").Text = roomAddress.ToString();
+            SetRoomConnectionState(asHost ? "房间开放中" : "已加入房间");
+            Get<TextBox>("RoomCode").Text = roomCode;
+            cancelJoin.Visibility = Visibility.Collapsed;
             exit.Content = asHost ? "解散房间" : "退出房间";
             exit.IsEnabled = true;
             episodes.UpdateRoomPanel();
@@ -319,17 +402,28 @@ namespace TwinPlay
                 Get<Button>("CloseSidebar").Focus();
         }
 
+        private void SetRoomConnectionState(string state)
+        {
+            var label = Get<TextBlock>("RoomState");
+            if (label.Text == state)
+                return;
+            label.Text = state;
+            RaiseFeedbackEvent(label, state);
+        }
+
         private void ShowMembers(Member[] members, bool asHost)
         {
+            var self = asHost ? id : guest.Id;
             memberLatencies = memberLatencies.Where(latency => members.Any(member => member.Id == latency.Id)).ToArray();
             var rows = members.Select(member =>
             {
                 var row = Array.Find(memberRows, old => old.Id == member.Id &&
                     old.Name == member.Name && old.CanControl == member.CanControlPlayback);
                 if (row == null)
-                    row = new MemberRow(member, id, asHost);
-                row.SetPlaylist(member, id);
-                row.SetCopyPending(pendingPlaylistRequest != Guid.Empty);
+                    row = new MemberRow(member, self, asHost);
+                row.SetConnection(member.Path, member.IsReconnecting || guestReconnecting && member.Id == self);
+                row.SetPlaylist(member, self);
+                row.SetCopyPending(guestReconnecting || pendingPlaylistRequest != Guid.Empty);
                 return row;
             }).ToArray();
             if (!rows.SequenceEqual(memberRows))
@@ -338,7 +432,7 @@ namespace TwinPlay
                 Get<ItemsControl>("Members").ItemsSource = memberRows;
             }
             UpdateLatencyLabels();
-            bool canControl = members.First(member => member.Id == id).CanControlPlayback;
+            bool canControl = !guestReconnecting && members.First(member => member.Id == self).CanControlPlayback;
             player.SetRoomAccess(true, canControl);
             episodes.SetRoomAccess(true, canControl);
         }
@@ -358,7 +452,7 @@ namespace TwinPlay
                 if (row.IsHost)
                     continue;
                 var sample = Array.Find(memberLatencies, latency => latency.Id == row.Id);
-                row.SetLatency(waiting ? MemberLatency.Waiting : sample == null ? MemberLatency.Measuring : sample.Milliseconds);
+                row.SetLatency(waiting || row.IsReconnecting ? MemberLatency.Waiting : sample == null ? MemberLatency.Measuring : sample.Milliseconds);
             }
             UpdateLatencyLabels(memberRows.Length);
         }
@@ -386,7 +480,7 @@ namespace TwinPlay
             }
             else if (host != null)
                 host.RequestPlayback(action, value, episodeRun);
-            else if (guest != null)
+            else if (guest != null && !guestReconnecting)
                 guest.RequestPlayback(action, value, episodeRun);
         }
 
@@ -408,7 +502,10 @@ namespace TwinPlay
             else if (host != null)
                 host.UpdatePlaylist(playlist);
             else if (guest != null)
-                guest.UpdatePlaylist(playlist);
+            {
+                if (!guestReconnecting)
+                    guest.UpdatePlaylist(playlist);
+            }
             else
                 return;
             player.SetState(playback, episodes.SourceAt(playback.Slot), reopen);
@@ -430,7 +527,7 @@ namespace TwinPlay
             }
             else if (host != null)
                 host.ReportVideoEnd(timeline);
-            else if (guest != null)
+            else if (guest != null && !guestReconnecting)
                 guest.ReportVideoEnd(timeline);
         }
 
@@ -472,7 +569,7 @@ namespace TwinPlay
 
         private async void CopyMemberPlaylist(Guid donor)
         {
-            if (pendingPlaylistRequest != Guid.Empty || solo != null)
+            if (pendingPlaylistRequest != Guid.Empty || solo != null || guestReconnecting)
                 return;
             if (host != null)
             {
@@ -499,7 +596,7 @@ namespace TwinPlay
         {
             pendingPlaylistRequest = request;
             foreach (var row in memberRows)
-                row.SetCopyPending(request != Guid.Empty);
+                row.SetCopyPending(guestReconnecting || request != Guid.Empty);
         }
 
         private void FinishPlaylistCopy(EpisodePlaylist playlist)
@@ -539,10 +636,10 @@ namespace TwinPlay
                 peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
-        private void CopyAddress()
+        private void CopyRoomCode()
         {
-            try { Clipboard.SetText(roomAddress.ToString()); ShowRoomFeedback("已复制房主地址。"); }
-            catch (ExternalException) { ShowRoomFeedback("复制失败。可选中房主地址后按 Ctrl+C。", true); }
+            try { Clipboard.SetText(roomCode); ShowRoomFeedback("已复制房间号。"); }
+            catch (ExternalException) { ShowRoomFeedback("复制失败。可选中房间号后按 Ctrl+C。", true); }
         }
 
         private Task ExitCurrentRoom(string message = null, bool error = false, bool guestFinished = false)
@@ -555,6 +652,9 @@ namespace TwinPlay
                 return Task.CompletedTask;
             host = null;
             guest = null;
+            bool continuePlayback = guestFinished && guestReconnecting && error;
+            guestReconnecting = false;
+            cancelJoin.Visibility = Visibility.Collapsed;
             SetPlaylistRequest(Guid.Empty);
 
             if (!closing && solo == null)
@@ -570,22 +670,22 @@ namespace TwinPlay
                 if (oldGuest != null)
                     oldGuest.Exit();
             });
-            cleanup = FinishRoomExit(disconnect, message ?? (oldHost != null ? "房间已结束。" : "你已退出房间。"), error);
+            cleanup = FinishRoomExit(disconnect, message ?? (oldHost != null ? "房间已结束。" : "你已退出房间。"), error, continuePlayback);
             return cleanup;
         }
 
-        private async Task FinishRoomExit(Task disconnect, string message, bool error)
+        private async Task FinishRoomExit(Task disconnect, string message, bool error, bool continuePlayback)
         {
             try
             {
                 if (solo == null && !closing)
                 {
-                    double position = await player.PauseAtDisplayedPosition();
+                    var local = continuePlayback ? player.SnapshotForSolo() : playback.PausedAt(await player.PauseAtDisplayedPosition());
                     alignment.LeaveRoom();
                     episodes.SetRoomAccess(false, true);
                     player.SetRoomAccess(false, true);
-                    solo = new Room(id, Environment.MachineName, episodes.Playlist, playback.PausedAt(position));
-                    SetPlaybackState(solo.Playback, holdFrame: true);
+                    solo = new Room(id, Environment.MachineName, episodes.Playlist, local);
+                    SetPlaybackState(solo.Playback, holdFrame: !continuePlayback);
                     RoomLog.Write("SOLO_PLAYBACK leave " + solo.Playback);
                     latencyTimer.Stop();
                     memberRows = new MemberRow[0];
@@ -603,7 +703,6 @@ namespace TwinPlay
                 if (!closing)
                 {
                     SetFormEnabled(true);
-                    UpdateSetup();
                     ShowRoomFeedback(message, error);
                     if (!episodes.IsRoomPanelOpen)
                         ShowFeedback(message, error);
@@ -674,6 +773,9 @@ namespace TwinPlay
             public bool CanControl { get; private set; }
             public string Name { get; private set; }
             public string Detail { get; private set; }
+            public bool IsReconnecting { get; private set; }
+            internal RoomPath Path { get; private set; }
+            public string Connection { get; private set; }
             public string Latency { get; private set; }
             public Visibility LatencyVisibility { get { return IsHost ? Visibility.Collapsed : Visibility.Visible; } }
             public string PermissionAction { get; private set; }
@@ -701,6 +803,26 @@ namespace TwinPlay
                 PermissionLabel = PermissionAction + " · " + Name;
             }
 
+            internal void SetConnection(RoomPath path, bool waiting)
+            {
+                if (Path == path && IsReconnecting == waiting)
+                    return;
+                Path = path;
+                IsReconnecting = waiting;
+                switch (path)
+                {
+                    case RoomPath.Host: Connection = "房主本机"; break;
+                    case RoomPath.Loopback: Connection = "同机"; break;
+                    case RoomPath.Lan: Connection = "局域网"; break;
+                    case RoomPath.Radmin: Connection = "Radmin"; break;
+                    case RoomPath.Relay: Connection = "云中转"; break;
+                    default: Connection = ""; break;
+                }
+                if (waiting)
+                    Connection += " · 重连中";
+                Notify("Connection");
+            }
+
             internal void SetPlaylist(Member member, Guid self)
             {
                 var source = member.CurrentSource.Label;
@@ -710,7 +832,7 @@ namespace TwinPlay
                     Notify("SourceLabel");
                 }
 
-                var visibility = member.Id != self && member.CanSharePlaylist ? Visibility.Visible : Visibility.Collapsed;
+                var visibility = member.Id != self && !member.IsReconnecting && member.CanSharePlaylist ? Visibility.Visible : Visibility.Collapsed;
                 if (CopyVisibility != visibility)
                 {
                     CopyVisibility = visibility;

@@ -5,6 +5,8 @@ using System.Text;
 
 namespace TwinPlay
 {
+    internal enum RoomPath : byte { Unknown, Host, Loopback, Lan, Radmin, Relay }
+
     internal sealed class Member
     {
         public readonly Guid Id;
@@ -13,9 +15,12 @@ namespace TwinPlay
         public readonly bool CanControlPlayback;
         public readonly EpisodeReference CurrentSource;
         public readonly bool CanSharePlaylist;
+        public readonly bool IsReconnecting;
+        public readonly RoomPath Path;
 
         public Member(Guid id, string name, bool isHost, bool canControlPlayback,
-            EpisodeReference currentSource = default(EpisodeReference), bool canSharePlaylist = false)
+            EpisodeReference currentSource = default(EpisodeReference), bool canSharePlaylist = false, bool isReconnecting = false,
+            RoomPath path = RoomPath.Unknown)
         {
             Id = id;
             Name = name;
@@ -23,6 +28,13 @@ namespace TwinPlay
             CanControlPlayback = canControlPlayback;
             CurrentSource = currentSource;
             CanSharePlaylist = canSharePlaylist;
+            IsReconnecting = isReconnecting;
+            Path = path;
+        }
+
+        public Member WithPath(RoomPath path)
+        {
+            return new Member(Id, Name, IsHost, CanControlPlayback, CurrentSource, CanSharePlaylist, IsReconnecting, path);
         }
 
         public static string ValidateName(string input)
@@ -48,6 +60,7 @@ namespace TwinPlay
         public const int Capacity = 17;
         private readonly List<Member> members = new List<Member>();
         private readonly Dictionary<Guid, EpisodePlaylist> playlists = new Dictionary<Guid, EpisodePlaylist>();
+        private readonly HashSet<Guid> reconnecting = new HashSet<Guid>();
         private long handledEnd = -1;
         public readonly Guid HostId;
         public PlaybackState Playback { get; private set; }
@@ -82,7 +95,15 @@ namespace TwinPlay
         public void Leave(Guid id)
         {
             members.RemoveAll(member => !member.IsHost && member.Id == id);
+            reconnecting.Remove(id);
             if (id != HostId && playlists.Remove(id))
+                Playback = WithAvailability(Playback, advanceRevision: true);
+        }
+
+        public void SetReconnecting(Guid id, bool waiting)
+        {
+            bool changed = waiting ? reconnecting.Add(id) : reconnecting.Remove(id);
+            if (changed)
                 Playback = WithAvailability(Playback, advanceRevision: true);
         }
 
@@ -94,7 +115,7 @@ namespace TwinPlay
                 var member = members[i];
                 var playlist = playlists[member.Id];
                 result[i] = new Member(member.Id, member.Name, member.IsHost, member.CanControlPlayback,
-                    playlist.At(Playback.Slot), playlist.CanShare);
+                    playlist.At(Playback.Slot), playlist.CanShare, reconnecting.Contains(member.Id));
             }
             return result;
         }
@@ -123,23 +144,29 @@ namespace TwinPlay
         public EpisodePlaylist SharedPlaylist(Guid requester, Guid donor)
         {
             EpisodePlaylist playlist;
-            return requester != donor && playlists.TryGetValue(donor, out playlist) && playlist.CanShare
+            return requester != donor && !reconnecting.Contains(donor) && playlists.TryGetValue(donor, out playlist) && playlist.CanShare
                 ? playlist : null;
         }
 
         private PlaybackState WithAvailability(PlaybackState state, bool advanceRevision = false)
         {
             int lastSlot = state.Slot;
-            foreach (var episodes in playlists.Values)
-                lastSlot = Math.Max(lastSlot, episodes.Length);
-            return state.WithAvailability(lastSlot, FindAvailableSlot(state.Slot, -1, lastSlot),
-                FindAvailableSlot(state.Slot, 1, lastSlot), advanceRevision);
+            var available = new List<EpisodePlaylist>();
+            foreach (var entry in playlists)
+            {
+                if (reconnecting.Contains(entry.Key))
+                    continue;
+                available.Add(entry.Value);
+                lastSlot = Math.Max(lastSlot, entry.Value.Length);
+            }
+            return state.WithAvailability(lastSlot, FindAvailableSlot(available, state.Slot, -1, lastSlot),
+                FindAvailableSlot(available, state.Slot, 1, lastSlot), advanceRevision);
         }
 
-        private int FindAvailableSlot(int currentSlot, int direction, int lastSlot)
+        private static int FindAvailableSlot(List<EpisodePlaylist> available, int currentSlot, int direction, int lastSlot)
         {
             for (int slot = currentSlot + direction; slot >= 1 && slot <= lastSlot; slot += direction)
-                foreach (var episodes in playlists.Values)
+                foreach (var episodes in available)
                     if (episodes.HasVideo(slot))
                         return slot;
             return 0;
@@ -147,7 +174,7 @@ namespace TwinPlay
 
         public bool ApplyPlayback(Guid id, PlaybackAction action, double value, long episodeRun)
         {
-            if (!members.Exists(member => member.Id == id && member.CanControlPlayback))
+            if (reconnecting.Contains(id) || !members.Exists(member => member.Id == id && member.CanControlPlayback))
                 return false;
 
             var current = Playback;
@@ -233,7 +260,7 @@ namespace TwinPlay
         {
             var current = Playback;
             EpisodePlaylist episodes;
-            if (!current.AutoAdvance || !current.Playing || timeline != current.Timeline || handledEnd == timeline ||
+            if (!current.AutoAdvance || !current.Playing || timeline != current.Timeline || handledEnd == timeline || reconnecting.Contains(id) ||
                 !playlists.TryGetValue(id, out episodes) || !episodes.HasVideo(current.Slot))
                 return false;
 

@@ -17,8 +17,11 @@ namespace TwinPlay
         private readonly object gate = new object();
         private readonly Room room;
         private readonly TcpListener listener;
+        private readonly RelayHostTransport relay;
+        private readonly DirectRoomHost direct;
         private readonly HashSet<Peer> connections = new HashSet<Peer>();
         private readonly Dictionary<Guid, Peer> guests = new Dictionary<Guid, Peer>();
+        private readonly Dictionary<Guid, ResumableMember> resumableMembers = new Dictionary<Guid, ResumableMember>();
         private readonly Action<HostSession, Member[]> changed;
         private readonly Action<HostSession, PlaybackState> playbackChanged;
         private readonly Action<HostSession, MemberLatency[]> latenciesChanged;
@@ -30,22 +33,54 @@ namespace TwinPlay
         public HostSession(IPAddress address, Guid id, string name, EpisodePlaylist initialEpisodes, PlaybackState initialPlayback,
             Action<HostSession, Member[]> changed,
             Action<HostSession, PlaybackState> playbackChanged, Action<HostSession, MemberLatency[]> latenciesChanged,
-            Action<HostSession, AlignmentJob> alignmentRequested)
+            Action<HostSession, AlignmentJob> alignmentRequested, RelayHostTransport relay = null, DirectRoomHost direct = null)
         {
             this.changed = changed;
             this.playbackChanged = playbackChanged;
             this.latenciesChanged = latenciesChanged;
             this.alignmentRequested = alignmentRequested;
+            this.relay = relay;
+            this.direct = direct;
             room = new Room(id, name, initialEpisodes, initialPlayback);
-            listener = new TcpListener(address, Network.Port);
-            listener.ExclusiveAddressUse = true;
-            listener.Start();
-            RoomLog.Write("HOST_LISTEN " + listener.LocalEndpoint);
+            if (relay == null)
+            {
+                listener = new TcpListener(address, Network.Port);
+                listener.ExclusiveAddressUse = true;
+                listener.Start();
+                RoomLog.Write("HOST_LISTEN " + listener.LocalEndpoint);
+            }
+            else
+                RoomLog.Write("HOST_RELAY_OPEN");
             RoomLog.Write("HOST_PLAYBACK open " + room.Playback.SnapshotAt(PlaybackState.Now));
             heartbeat = new Timer(SendHeartbeats, null, Network.HeartbeatInterval, Network.HeartbeatInterval);
-            changed(this, room.Snapshot());
+            changed(this, MembersWithPaths());
             playbackChanged(this, room.Playback);
-            Network.StartWorker(Accept);
+            if (listener != null)
+                Network.StartWorker(Accept);
+            if (direct != null)
+                direct.Start(AcceptDirect);
+        }
+
+        public void AcceptRelay(Stream stream)
+        {
+            lock (gate)
+            {
+                if (ended || connections.Count >= MaxConnections)
+                    stream.Dispose();
+                else
+                    StartPeer(new Peer(this, stream));
+            }
+        }
+
+        private void AcceptDirect(TcpClient client, RoomPath path)
+        {
+            lock (gate)
+            {
+                if (ended || connections.Count >= MaxConnections)
+                    client.Close();
+                else
+                    StartPeer(new Peer(this, client, (IPEndPoint)client.Client.RemoteEndPoint, path, secureDirect: true));
+            }
         }
 
         private void Accept()
@@ -70,23 +105,55 @@ namespace TwinPlay
                         continue;
                     }
 
-                    var peer = new Peer(this, client, endpoint);
-                    connections.Add(peer);
-                    Network.StartWorker(peer.Read);
+                    StartPeer(new Peer(this, client, endpoint));
                 }
             }
         }
 
-        private Message? Admit(Peer peer, Guid id, string name)
+        private void StartPeer(Peer peer)
+        {
+            connections.Add(peer);
+            Network.StartWorker(peer.Read);
+        }
+
+        private Message? Admit(Peer peer, Guid id, string name, Guid credential, bool resume)
         {
             lock (gate)
             {
                 if (ended)
                     return Message.Ended;
                 var before = room.Playback;
-                var playlist = room.HostPlaylistForJoin();
-                if (!room.Join(id, name, playlist))
-                    return Message.Full;
+                EpisodePlaylist playlist;
+                bool returning = false;
+                if (!peer.Resumable)
+                {
+                    playlist = room.HostPlaylistForJoin();
+                    if (!room.Join(id, name, playlist))
+                        return Message.Full;
+                }
+                else
+                {
+                    ResumableMember member;
+                    if (resumableMembers.TryGetValue(id, out member))
+                    {
+                        if (!member.Authenticates(credential) || member.ExpiresAt <= PlaybackState.Now)
+                            return Message.ResumeRejected;
+                        playlist = member.InitialPlaylist;
+                        member.ExpiresAt = double.PositiveInfinity;
+                        member.Path = peer.Path;
+                        room.SetReconnecting(id, false);
+                        returning = true;
+                    }
+                    else
+                    {
+                        if (resume || credential == Guid.Empty)
+                            return Message.ResumeRejected;
+                        playlist = room.HostPlaylistForJoin();
+                        if (!room.Join(id, name, playlist))
+                            return Message.Full;
+                        resumableMembers.Add(id, new ResumableMember(credential, playlist, peer.Path));
+                    }
+                }
 
                 Peer previous;
                 if (guests.TryGetValue(id, out previous))
@@ -98,10 +165,9 @@ namespace TwinPlay
                 peer.Id = id;
                 peer.JoinedAt = PlaybackState.Now;
                 guests[id] = peer;
-                Network.StartWorker(peer.Write);
-                RoomLog.Write((previous == null ? "HOST_JOIN " : "HOST_REPLACE ") + peer.Endpoint);
-                // The same redacted slots seed the roster and are delivered before the first playback state.
-                peer.Queue(Wire.Encode(Message.JoinedPlaylist, playlist.Write));
+                RoomLog.Write((previous != null ? "HOST_REPLACE " : returning ? "HOST_REATTACH " : "HOST_JOIN ") + peer.Endpoint);
+                RoomLog.Write("HOST_MEMBER_PATH path=" + peer.Path);
+                peer.Queue(resume ? Wire.Encode(Message.RelayResumed) : Wire.Encode(Message.JoinedPlaylist, playlist.Write));
                 PublishRoster();
                 if (room.Playback != before)
                     PublishPlayback(PlaybackSnapshot(), "availability");
@@ -110,11 +176,14 @@ namespace TwinPlay
                 if (alignmentSource != null)
                     peer.Queue(Wire.Encode(Message.AlignmentSource, alignmentSource.Write));
                 peer.QueuePing(peer.JoinedAt, Wire.Encode(Message.Ping, output => output.Write(peer.JoinedAt)));
+                if (resume)
+                    RoomLog.Write(peer.HasPaths ? "HOST_MEMBER_RESUMED path=" + peer.Path : "HOST_RELAY_RESUMED");
+                Network.StartWorker(peer.Write);
                 return null;
             }
         }
 
-        private void Detach(Peer peer)
+        private void Detach(Peer peer, bool explicitLeave = false)
         {
             lock (gate)
             {
@@ -125,8 +194,18 @@ namespace TwinPlay
                 {
                     guests.Remove(peer.Id);
                     var before = room.Playback;
-                    room.Leave(peer.Id);
-                    RoomLog.Write("HOST_LEFT " + peer.Endpoint);
+                    if (peer.Resumable && !explicitLeave)
+                    {
+                        resumableMembers[peer.Id].ExpiresAt = PlaybackState.Now + Network.RelayMemberGraceSeconds;
+                        room.SetReconnecting(peer.Id, true);
+                        RoomLog.Write(peer.HasPaths ? "HOST_MEMBER_RECONNECTING path=" + peer.Path : "HOST_RELAY_MEMBER_RECONNECTING");
+                    }
+                    else
+                    {
+                        resumableMembers.Remove(peer.Id);
+                        room.Leave(peer.Id);
+                        RoomLog.Write("HOST_LEFT " + peer.Endpoint);
+                    }
                     PublishRoster();
                     if (room.Playback != before)
                         PublishPlayback(PlaybackSnapshot(), "availability");
@@ -134,13 +213,30 @@ namespace TwinPlay
             }
         }
 
+        private Member[] MembersWithPaths()
+        {
+            return room.Snapshot().Select(member =>
+            {
+                if (member.IsHost)
+                    return member.WithPath(RoomPath.Host);
+                ResumableMember prior;
+                return member.WithPath(resumableMembers.TryGetValue(member.Id, out prior) ? prior.Path : RoomPath.Radmin);
+            }).ToArray();
+        }
+
         // The lock orders room mutations and queued broadcasts. Socket writes run in each peer's writer.
         private void PublishRoster()
         {
-            var members = room.Snapshot();
-            var packet = Wire.Roster(members);
+            var members = MembersWithPaths();
+            byte[] paths = null;
+            byte[] legacy = null;
             foreach (var peer in guests.Values)
-                peer.Queue(packet);
+            {
+                if (peer.HasPaths)
+                    peer.Queue(paths ?? (paths = Wire.Roster(members, withPath: true)));
+                else
+                    peer.Queue(legacy ?? (legacy = Wire.Roster(members, relay: peer.Resumable)));
+            }
             RoomLog.Write("HOST_ROSTER members=" + members.Length);
             changed(this, members);
         }
@@ -149,7 +245,10 @@ namespace TwinPlay
         {
             lock (gate)
             {
-                if (ended || guests.Count == 0)
+                if (ended)
+                    return;
+                ExpireMembers(PlaybackState.Now);
+                if (guests.Count == 0)
                     return;
                 var state = PlaybackSnapshot();
                 var packet = Wire.Playback(state);
@@ -166,6 +265,22 @@ namespace TwinPlay
                 RoomLog.Write("HOST_SYNC " + state);
                 latenciesChanged(this, latencies);
             }
+        }
+
+        private void ExpireMembers(double now)
+        {
+            var expired = resumableMembers.Where(entry => entry.Value.ExpiresAt <= now).Select(entry => entry.Key).ToArray();
+            if (expired.Length == 0)
+                return;
+            var before = room.Playback;
+            foreach (var id in expired)
+            {
+                resumableMembers.Remove(id);
+                room.Leave(id);
+            }
+            PublishRoster();
+            if (room.Playback != before)
+                PublishPlayback(PlaybackSnapshot(), "availability");
         }
 
         private void ReceivePong(Peer peer, double sent)
@@ -190,7 +305,9 @@ namespace TwinPlay
             {
                 if (ended || !room.SetPlaybackPermission(id, allowed))
                     return;
-                RoomLog.Write("HOST_PERMISSION peer=" + guests[id].Endpoint + " allowed=" + allowed);
+                Peer peer;
+                RoomLog.Write("HOST_PERMISSION peer=" + (guests.TryGetValue(id, out peer) ? peer.Endpoint : "reconnecting") +
+                    " allowed=" + allowed);
                 PublishRoster();
             }
         }
@@ -346,7 +463,8 @@ namespace TwinPlay
                 if (ended)
                     return;
                 ended = true;
-                listener.Stop();
+                if (listener != null)
+                    listener.Stop();
                 heartbeat.Dispose();
                 notified = guests.Values.ToArray();
                 foreach (var peer in connections)
@@ -357,6 +475,7 @@ namespace TwinPlay
                         peer.Finish(Ended);
                 }
                 guests.Clear();
+                resumableMembers.Clear();
             }
 
             var timer = Stopwatch.StartNew();
@@ -366,31 +485,73 @@ namespace TwinPlay
                 if (!peer.WriterDone.Wait(remaining))
                     peer.Cancel();
             }
+            if (direct != null)
+                direct.Dispose();
+            if (relay != null)
+                relay.Dispose();
             RoomLog.Write("HOST_ENDED");
+        }
+
+        private sealed class ResumableMember
+        {
+            private readonly byte[] credential;
+            public readonly EpisodePlaylist InitialPlaylist;
+            public RoomPath Path;
+            public double ExpiresAt = double.PositiveInfinity;
+
+            public ResumableMember(Guid credential, EpisodePlaylist initialPlaylist, RoomPath path)
+            {
+                this.credential = credential.ToByteArray();
+                InitialPlaylist = initialPlaylist;
+                Path = path;
+            }
+
+            public bool Authenticates(Guid candidate)
+            {
+                var bytes = candidate.ToByteArray();
+                int difference = 0;
+                for (int i = 0; i < bytes.Length; i++)
+                    difference |= credential[i] ^ bytes[i];
+                return difference == 0;
+            }
         }
 
         private sealed class Peer
         {
             private readonly HostSession host;
             private readonly TcpClient client;
+            private readonly bool secureDirect;
             private readonly RoomOutbox outgoing = new RoomOutbox();
-            private NetworkStream stream;
+            private Stream stream;
             private int cancelled;
             private double? pingSent;
             private double? lastPong;
             private int roundTrip = MemberLatency.Measuring;
             public double NextAlignment;
             public AlignmentJob Alignment;
-            public readonly IPEndPoint Endpoint;
+            public readonly string Endpoint;
+            public readonly RoomPath Path;
+            public bool HasPaths { get; private set; }
+            public bool Resumable { get { return secureDirect || client == null; } }
             public readonly ManualResetEventSlim WriterDone = new ManualResetEventSlim();
             public Guid Id;
             public double JoinedAt;
 
-            public Peer(HostSession host, TcpClient client, IPEndPoint endpoint)
+            public Peer(HostSession host, TcpClient client, IPEndPoint endpoint, RoomPath path = RoomPath.Radmin, bool secureDirect = false)
             {
                 this.host = host;
                 this.client = client;
-                Endpoint = endpoint;
+                this.secureDirect = secureDirect;
+                Path = path;
+                Endpoint = endpoint.ToString();
+            }
+
+            public Peer(HostSession host, Stream stream)
+            {
+                this.host = host;
+                this.stream = stream;
+                Path = RoomPath.Relay;
+                Endpoint = "relay";
             }
 
             public void Queue(byte[] packet)
@@ -449,7 +610,10 @@ namespace TwinPlay
                 if (Interlocked.Exchange(ref cancelled, 1) != 0)
                     return;
                 StopAlignment();
-                client.Close();
+                if (client != null)
+                    client.Close();
+                if (stream != null)
+                    stream.Dispose();
                 outgoing.Complete();
             }
 
@@ -457,11 +621,23 @@ namespace TwinPlay
             {
                 try
                 {
-                    Network.Configure(client);
-                    stream = client.GetStream();
+                    if (client != null)
+                    {
+                        Network.Configure(client);
+                        var opened = secureDirect ? host.direct.Authenticate(client) : client.GetStream();
+                        stream = opened;
+                        if (Volatile.Read(ref cancelled) != 0)
+                        {
+                            opened.Dispose();
+                            return;
+                        }
+                    }
+                    Network.SetStreamTimeouts(stream, Network.HandshakeTimeout);
                     using (var hello = Wire.Read(stream))
                     {
-                        if ((Message)hello.ReadByte() != Message.Hello)
+                        var message = (Message)hello.ReadByte();
+                        HasPaths = message == Message.RoomHello && Resumable;
+                        if (!HasPaths && (secureDirect || message != (Resumable ? Message.RelayHello : Message.Hello)))
                             throw new InvalidDataException("Hello required.");
                         if (!Wire.IsCompatible(hello))
                         {
@@ -470,8 +646,10 @@ namespace TwinPlay
                         }
                         var id = Wire.ReadId(hello);
                         var name = Member.ValidateName(hello.ReadString());
+                        var credential = Resumable ? Wire.ReadId(hello) : Guid.Empty;
+                        bool resume = Resumable && hello.ReadBoolean();
                         Wire.RequireEnd(hello);
-                        var rejection = host.Admit(this, id, name);
+                        var rejection = host.Admit(this, id, name, credential, resume);
                         if (rejection.HasValue)
                         {
                             WritePacket(Wire.Encode(rejection.Value));
@@ -479,7 +657,7 @@ namespace TwinPlay
                         }
                     }
 
-                    client.ReceiveTimeout = Network.ReadTimeout;
+                    Network.SetStreamTimeouts(stream, Network.ReadTimeout);
                     while (true)
                     {
                         using (var input = Wire.Read(stream))
@@ -492,7 +670,7 @@ namespace TwinPlay
                                 var action = Wire.ReadPlaybackRequest(input, out value, out episodeRun);
                                 lock (host.gate)
                                     if (host.IsCurrent(this))
-                                        host.ApplyPlayback(Id, action, value, episodeRun, Endpoint.ToString());
+                                        host.ApplyPlayback(Id, action, value, episodeRun, Endpoint);
                                 continue;
                             }
                             if (message == Message.EpisodePlaylist)
@@ -522,7 +700,7 @@ namespace TwinPlay
                                 Wire.RequireEnd(input);
                                 lock (host.gate)
                                     if (host.IsCurrent(this))
-                                        host.ReportVideoEnd(Id, timeline, Endpoint.ToString());
+                                        host.ReportVideoEnd(Id, timeline, Endpoint);
                                 continue;
                             }
                             if (message == Message.ClockRequest)
@@ -563,14 +741,17 @@ namespace TwinPlay
                             }
                             Wire.RequireEnd(input);
                             if (message == Message.Leave)
+                            {
+                                host.Detach(this, explicitLeave: true);
                                 return;
+                            }
                             throw new InvalidDataException("Unexpected guest message.");
                         }
                     }
                 }
                 catch (Exception error)
                 {
-                    if (!Network.IsConnectionError(error))
+                    if (!DirectRoomHost.IsDirectError(error))
                         throw;
                 }
                 finally
@@ -587,7 +768,8 @@ namespace TwinPlay
                         WritePacket(packet);
                     if (Volatile.Read(ref cancelled) == 0)
                     {
-                        client.Client.Shutdown(SocketShutdown.Send);
+                        if (client != null)
+                            client.Client.Shutdown(SocketShutdown.Send);
                         RoomLog.Write("HOST_SENT_ENDED " + Endpoint);
                     }
                 }
