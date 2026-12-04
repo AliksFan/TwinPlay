@@ -19,9 +19,9 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("TwinPlay")]
 [assembly: AssemblyProduct("TwinPlay")]
 [assembly: AssemblyDescription("TwinPlay 本地和 B 站分集同步")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("0.1.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyInformationalVersion("0.2.0")]
 
 namespace TwinPlay
 {
@@ -219,7 +219,14 @@ namespace TwinPlay
                         {
                             if (opened != null && host == opened)
                                 SetRoomConnectionState(status);
-                        }), () => direct == null ? new byte[0] : direct.Describe());
+                        }), () => direct == null ? new byte[0] : direct.Describe(), new WanRoomHost(stream =>
+                        {
+                            var session = Volatile.Read(ref opened);
+                            if (session == null)
+                                stream.Dispose();
+                            else
+                                session.AcceptWan(stream);
+                        }));
                     }
                     catch
                     {
@@ -264,8 +271,10 @@ namespace TwinPlay
                 (sender, members) => Dispatch(() => { if (host == sender) ShowMembers(members, true); }),
                 (sender, state) => Dispatch(() => { if (host == sender) SetPlaybackState(state); }),
                 (sender, latencies) => Dispatch(() => { if (host == sender) SetLatencies(latencies); }),
-                (sender, job) => Dispatch(() => { if (host == sender) alignmentCapture.Run(sender, job); }), relay, direct);
+                (sender, job) => Dispatch(() => { if (host == sender) alignmentCapture.Run(sender, job); }), relay, direct,
+                chatReceived: (sender, entry) => Dispatch(() => { if (host == sender) player.Chat.Receive(new[] { entry }); }));
             host = session;
+            player.Chat.Bind(id, session.SendChat, ChatAccess.Ready);
             roomCode = relay.RoomCode;
             EnterRoom(true, true);
             UpdateLatencyLabels(1);
@@ -315,7 +324,16 @@ namespace TwinPlay
                 {
                     if (guest == session && solo == null)
                         ShowGuestReconnecting();
-                }), roomCode: roomCode);
+                }), roomCode: roomCode,
+                chatAvailable: (session, available) => Dispatch(() =>
+                {
+                    if (guest == session)
+                        player.Chat.SetAccess(available ? ChatAccess.Ready : ChatAccess.Legacy);
+                }), chatReceived: (session, entries) => Dispatch(() =>
+                {
+                    if (guest == session)
+                        player.Chat.Receive(entries);
+                }));
             SetFormEnabled(false);
             joinRoom.Content = "连接中…";
             cancelJoin.Visibility = Visibility.Visible;
@@ -327,6 +345,7 @@ namespace TwinPlay
         {
             if (playlist != null)
             {
+                player.Chat.Bind(guest.Id, guest.SendChat, ChatAccess.Connecting);
                 episodes.ApplyJoinedPlaylist(playlist);
                 RoomLog.Write("GUEST_PLAYLIST_APPLIED length=" + playlist.Length);
                 EnterRoom(false, members.First(member => member.Id == guest.Id).CanControlPlayback);
@@ -350,13 +369,14 @@ namespace TwinPlay
         private void ShowGuestReconnecting()
         {
             guestReconnecting = true;
+            player.Chat.SetAccess(ChatAccess.Reconnecting);
             player.SetRoomAccess(true, false);
             episodes.SetRoomAccess(true, false);
             alignment.SetHostSource(null);
             SetPlaylistRequest(Guid.Empty);
             var self = Array.Find(memberRows, row => row.Id == guest.Id);
             if (self != null)
-                self.SetConnection(self.Path, true);
+                self.SetConnection(self.Path, true, self.RelayAttemptsExhausted);
             UpdateLatencyLabels();
             SetRoomConnectionState("正在重连");
             ShowRoomFeedback(GuestReconnectingMessage);
@@ -421,7 +441,8 @@ namespace TwinPlay
                     old.Name == member.Name && old.CanControl == member.CanControlPlayback);
                 if (row == null)
                     row = new MemberRow(member, self, asHost);
-                row.SetConnection(member.Path, member.IsReconnecting || guestReconnecting && member.Id == self);
+                row.SetConnection(member.Path, member.IsReconnecting || guestReconnecting && member.Id == self,
+                    member.RelayAttemptsExhausted);
                 row.SetPlaylist(member, self);
                 row.SetCopyPending(guestReconnecting || pendingPlaylistRequest != Guid.Empty);
                 return row;
@@ -652,6 +673,7 @@ namespace TwinPlay
                 return Task.CompletedTask;
             host = null;
             guest = null;
+            player.Chat.Clear();
             bool continuePlayback = guestFinished && guestReconnecting && error;
             guestReconnecting = false;
             cancelJoin.Visibility = Visibility.Collapsed;
@@ -775,7 +797,11 @@ namespace TwinPlay
             public string Detail { get; private set; }
             public bool IsReconnecting { get; private set; }
             internal RoomPath Path { get; private set; }
+            internal bool RelayAttemptsExhausted { get; private set; }
             public string Connection { get; private set; }
+            public string RouteOutcome { get { return RelayAttemptsExhausted ? "已尝试 2 次，继续使用 ECS" : ""; } }
+            public Visibility ConnectionVisibility { get { return Path == RoomPath.Unknown ? Visibility.Collapsed : Visibility.Visible; } }
+            public Visibility RouteOutcomeVisibility { get { return RelayAttemptsExhausted ? Visibility.Visible : Visibility.Collapsed; } }
             public string Latency { get; private set; }
             public Visibility LatencyVisibility { get { return IsHost ? Visibility.Collapsed : Visibility.Visible; } }
             public string PermissionAction { get; private set; }
@@ -803,12 +829,13 @@ namespace TwinPlay
                 PermissionLabel = PermissionAction + " · " + Name;
             }
 
-            internal void SetConnection(RoomPath path, bool waiting)
+            internal void SetConnection(RoomPath path, bool waiting, bool relayAttemptsExhausted)
             {
-                if (Path == path && IsReconnecting == waiting)
+                if (Path == path && IsReconnecting == waiting && RelayAttemptsExhausted == relayAttemptsExhausted)
                     return;
                 Path = path;
                 IsReconnecting = waiting;
+                RelayAttemptsExhausted = relayAttemptsExhausted;
                 switch (path)
                 {
                     case RoomPath.Host: Connection = "房主本机"; break;
@@ -816,11 +843,15 @@ namespace TwinPlay
                     case RoomPath.Lan: Connection = "局域网"; break;
                     case RoomPath.Radmin: Connection = "Radmin"; break;
                     case RoomPath.Relay: Connection = "云中转"; break;
+                    case RoomPath.Wan: Connection = "公网直连"; break;
                     default: Connection = ""; break;
                 }
                 if (waiting)
                     Connection += " · 重连中";
                 Notify("Connection");
+                Notify("RouteOutcome");
+                Notify("ConnectionVisibility");
+                Notify("RouteOutcomeVisibility");
             }
 
             internal void SetPlaylist(Member member, Guid self)

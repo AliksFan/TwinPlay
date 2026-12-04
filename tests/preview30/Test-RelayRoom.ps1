@@ -93,7 +93,7 @@ function Seek30([string]$Role, [double]$Seconds) {
     $slider.GetCurrentPattern($range).SetValue($Seconds)
 }
 
-function Permission30([bool]$Allow, [switch]$Disconnected, [string]$Member = 'guest') {
+function Permission30([bool]$Allow, [switch]$Disconnected, [string]$Member = 'guest', [switch]$SkipGuestWindow) {
     $peer = if ($Disconnected) { 'reconnecting' } else { '.+' }
     $before = @(Log-28 host "HOST_PERMISSION peer=$peer allowed=$Allow").Count
     Open-29 host ShowMembers ExitRoom
@@ -109,7 +109,7 @@ function Permission30([bool]$Allow, [switch]$Disconnected, [string]$Member = 'gu
     $permission = Until { OwnedElement-28 host MemberPermission } 'permission menu item'
     $permission.GetCurrentPattern($invoke).Invoke()
     $null = Until { @(Log-28 host "HOST_PERMISSION peer=$peer allowed=$Allow").Count -gt $before } 'host permission committed'
-    if ($Disconnected) { return }
+    if ($Disconnected -or $SkipGuestWindow) { return }
     $null = Until {
         Wake-29 $Member
         if ((Widget-28 $Member TogglePlay).Current.IsEnabled -eq $Allow) { $true }

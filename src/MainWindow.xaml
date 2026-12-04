@@ -494,6 +494,13 @@
                     <TextBlock Text="字幕" VerticalAlignment="Center" />
                   </DockPanel>
                 </Button>
+                <Button x:Name="ChatSettings" AutomationProperties.AutomationId="ChatSettings"
+                        AutomationProperties.Name="消息显示" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsArrow}" />
+                    <TextBlock Text="消息显示" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
                 <Button x:Name="OffsetSettings" AutomationProperties.AutomationId="OffsetSettings"
                         AutomationProperties.Name="个人偏移" Style="{StaticResource SettingsRow}" ToolTipService.ShowOnDisabled="True">
                   <DockPanel>
@@ -532,6 +539,7 @@
                 </StackPanel>
               </StackPanel>
               <StackPanel x:Name="SettingsOptions" Visibility="Collapsed" />
+              <StackPanel x:Name="ChatSettingsPage" Visibility="Collapsed" Margin="6,4,6,2" />
               <StackPanel x:Name="IntroSettingsPage" Visibility="Collapsed" Margin="6,4,6,2">
                 <TextBlock Text="跳过时长（秒）" FontSize="13" Margin="0,0,0,5" />
                 <StackPanel Orientation="Horizontal">
@@ -635,7 +643,12 @@
                           <ColumnDefinition Width="Auto" />
                           <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                        <Grid.RowDefinitions>
+                          <RowDefinition Height="Auto" />
+                          <RowDefinition Height="Auto" />
+                          <RowDefinition Height="Auto" />
+                          <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
                         <TextBlock Text="{Binding Name}" AutomationProperties.AutomationId="MemberName" FontSize="13"
                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" FontWeight="SemiBold"
                                    VerticalAlignment="Center" Margin="0,0,5,0" />
@@ -654,14 +667,22 @@
                                 AutomationProperties.Name="{Binding MoreLabel}" ToolTip="更多操作"
                                 Visibility="{Binding PermissionVisibility}" Style="{StaticResource CinemaButton}"
                                 MinHeight="29" MinWidth="26" Padding="3,0" FontSize="16" />
-                        <DockPanel Grid.Row="1" Grid.ColumnSpan="5">
-                          <TextBlock DockPanel.Dock="Right" Text="{Binding Connection}"
-                                     AutomationProperties.AutomationId="MemberConnection" Foreground="{StaticResource Muted}"
-                                     FontSize="12" Margin="6,0,3,0" />
-                          <TextBlock Text="{Binding SourceLabel}" AutomationProperties.AutomationId="MemberSource"
-                                     Foreground="#DAE6E2" FontSize="12" TextTrimming="CharacterEllipsis"
-                                     ToolTip="{Binding SourceLabel}" Margin="0,0,3,0" />
-                        </DockPanel>
+                        <TextBlock Grid.Row="1" Grid.ColumnSpan="5" Text="{Binding SourceLabel}"
+                                   AutomationProperties.AutomationId="MemberSource" Foreground="#DAE6E2"
+                                   FontSize="12" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding SourceLabel}" Margin="0,0,3,0" />
+                        <StackPanel Grid.Row="2" Grid.ColumnSpan="5" Orientation="Horizontal"
+                                    Visibility="{Binding ConnectionVisibility}">
+                          <TextBlock Text="最近确认线路" AutomationProperties.AutomationId="MemberRouteLabel"
+                                     Foreground="{StaticResource Muted}"
+                                     FontSize="12" Margin="0,2,8,0" />
+                          <TextBlock Text="{Binding Connection}" AutomationProperties.AutomationId="MemberConnection"
+                                     Foreground="#DAE6E2" FontSize="12" Margin="0,2,3,0" />
+                        </StackPanel>
+                        <TextBlock Grid.Row="3" Grid.ColumnSpan="5" Text="{Binding RouteOutcome}"
+                                   AutomationProperties.AutomationId="MemberRouteOutcome"
+                                   Visibility="{Binding RouteOutcomeVisibility}" Foreground="{StaticResource Muted}"
+                                   TextWrapping="Wrap" FontSize="12" Margin="0,2,3,0" />
                       </Grid>
                     </GroupBox>
                   </DataTemplate>

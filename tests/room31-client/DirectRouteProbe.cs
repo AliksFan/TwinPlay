@@ -35,19 +35,18 @@ namespace TwinPlay
                     publicAddress[69] = 113;
                     publicAddress[70] = 1;
                     publicAddress[66] = (byte)RoomPath.Lan;
-                    RoomPath path;
-                    using (var stream = DirectRoomGuest.Open(publicAddress, CancellationToken.None, out path))
-                        Check(stream == null && path == RoomPath.Unknown, "public endpoint rejected before dialing");
+                    Check(!DirectRoomGuest.TryUpgrade(publicAddress, CancellationToken.None, AcceptLoopback),
+                        "public endpoint rejected before dialing");
 
                     var badCapability = Descriptor(room.Description, room.Port);
                     badCapability[33] ^= 1;
-                    using (var stream = DirectRoomGuest.Open(badCapability, CancellationToken.None, out path))
-                        Check(stream == null && room.Authenticated == 0, "correct certificate alone cannot open a room stream");
+                    Check(!DirectRoomGuest.TryUpgrade(badCapability, CancellationToken.None, AcceptLoopback) && room.Authenticated == 0,
+                        "correct certificate alone cannot open a room stream");
 
                     var elapsed = Stopwatch.StartNew();
                     var alternatives = Descriptor(room.Description, wrong.Port, silent.Port, room.Port, room.Port);
-                    using (var stream = DirectRoomGuest.Open(alternatives, CancellationToken.None, out path))
-                        Check(stream != null && path == RoomPath.Loopback, "wrong and slow candidates fall through to the authenticated room");
+                    Check(DirectRoomGuest.TryUpgrade(alternatives, CancellationToken.None, AcceptLoopback),
+                        "wrong and slow candidates fall through to the authenticated room");
                     Check(elapsed.ElapsedMilliseconds < 3000 && silent.Accepted == 1, "unresponsive TLS candidate has a finite deadline");
                     Check(SpinWait.SpinUntil(() => room.Authenticated == 1 && wrong.Rejected == 1, 2000) && wrong.Authenticated == 0,
                         "one successful probe and no admission to the competing room");
@@ -59,8 +58,7 @@ namespace TwinPlay
                         Exception backgroundError = null;
                         Network.StartWorker(() =>
                         {
-                            RoomPath ignored;
-                            try { using (DirectRoomGuest.Open(cancellable, stop.Token, out ignored)) { } }
+                            try { DirectRoomGuest.TryUpgrade(cancellable, stop.Token, AcceptLoopback); }
                             catch (OperationCanceledException) { cancelled.Set(); }
                             catch (Exception error) { backgroundError = error; }
                         });
@@ -77,6 +75,14 @@ namespace TwinPlay
                 Console.Error.WriteLine(error);
                 return 1;
             }
+        }
+
+        private static bool AcceptLoopback(Stream stream, RoomPath path, int remainingMilliseconds)
+        {
+            if (path != RoomPath.Loopback || remainingMilliseconds <= 0)
+                return false;
+            stream.Dispose();
+            return true;
         }
 
         private static void RejectCode(string text)

@@ -5,7 +5,7 @@ using System.Text;
 
 namespace TwinPlay
 {
-    internal enum RoomPath : byte { Unknown, Host, Loopback, Lan, Radmin, Relay }
+    internal enum RoomPath : byte { Unknown, Host, Loopback, Lan, Radmin, Relay, Wan }
 
     internal sealed class Member
     {
@@ -17,10 +17,11 @@ namespace TwinPlay
         public readonly bool CanSharePlaylist;
         public readonly bool IsReconnecting;
         public readonly RoomPath Path;
+        public readonly bool RelayAttemptsExhausted;
 
         public Member(Guid id, string name, bool isHost, bool canControlPlayback,
             EpisodeReference currentSource = default(EpisodeReference), bool canSharePlaylist = false, bool isReconnecting = false,
-            RoomPath path = RoomPath.Unknown)
+            RoomPath path = RoomPath.Unknown, bool relayAttemptsExhausted = false)
         {
             Id = id;
             Name = name;
@@ -30,11 +31,13 @@ namespace TwinPlay
             CanSharePlaylist = canSharePlaylist;
             IsReconnecting = isReconnecting;
             Path = path;
+            RelayAttemptsExhausted = relayAttemptsExhausted;
         }
 
-        public Member WithPath(RoomPath path)
+        public Member WithPath(RoomPath path, bool relayAttemptsExhausted = false)
         {
-            return new Member(Id, Name, IsHost, CanControlPlayback, CurrentSource, CanSharePlaylist, IsReconnecting, path);
+            return new Member(Id, Name, IsHost, CanControlPlayback, CurrentSource, CanSharePlaylist, IsReconnecting,
+                path, relayAttemptsExhausted);
         }
 
         public static string ValidateName(string input)

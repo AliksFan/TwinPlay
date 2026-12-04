@@ -7,7 +7,7 @@ param(
     [string]$BaselineRoot = (Join-Path $PSScriptRoot '../..'),
     [string]$Case = 'Room',
     [string[]]$Roles = @('host','guest','observer'),
-    [ValidateSet('0.1.0-preview.28','0.1.0-preview.29','0.1.0-preview.30','0.1.0')][string]$ExpectedVersion = '0.1.0-preview.28',
+    [ValidateSet('0.1.0-preview.28','0.1.0-preview.29','0.1.0-preview.30','0.1.0-preview.31','0.1.0','0.2.0')][string]$ExpectedVersion = '0.1.0-preview.28',
     [ValidateSet('Radmin','Relay','RoomCode')][string]$Network = 'Radmin',
     [string]$VlcDirectory,
     [ValidateRange(20,900)][int]$TimeoutSeconds = 230,
@@ -24,7 +24,7 @@ $exe = (Get-Item -LiteralPath $package.executable.path).FullName
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
 if ($version -ne $ExpectedVersion -or $version -ne $package.version -or
     (Get-FileHash -LiteralPath $exe).Hash -ne $package.executable.sha256 -or
-    ($ExpectedVersion -in '0.1.0-preview.28','0.1.0-preview.29' -and $package.protocol -ne 10)) {
+    ($ExpectedVersion -in '0.1.0-preview.28','0.1.0-preview.29','0.2.0' -and $package.protocol -ne 10)) {
     throw "Expected the exact packaged $ExpectedVersion executable."
 }
 if ($VlcDirectory) { $VlcDirectory = (Resolve-Path -LiteralPath $VlcDirectory).Path }
@@ -107,7 +107,7 @@ if ($Network -eq 'Radmin') {
     $address = $interfaces[0].Address.ToString()
     $reservation = [Net.Sockets.TcpListener]::new($interfaces[0].Address, 0)
     try { $reservation.Start(); $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
-} elseif ($Network -eq 'RoomCode' -and $Roles.Count -gt 1) {
+} elseif ($Network -eq 'RoomCode') {
     $reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     try { $reservation.Start(); $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
 }
@@ -154,6 +154,7 @@ function Start-Preview28Role([string]$Role, [string]$Executable = $exe) {
     $start.EnvironmentVariables['TWINPLAY_LOG_DIR'] = $logs
     $start.EnvironmentVariables['TWINPLAY_PLAYLIST_DATA'] = Join-Path $profile 'playlist'
     $start.EnvironmentVariables['TWINPLAY_WEBVIEW_DATA'] = Join-Path $profile 'webview'
+    $start.EnvironmentVariables['TWINPLAY_CHAT_DATA'] = Join-Path $profile 'chat'
     if ($VlcDirectory) {
         $start.EnvironmentVariables['TWINPLAY_VLC_HOME'] = $VlcDirectory
     } else { $start.EnvironmentVariables.Remove('TWINPLAY_VLC_HOME') }
@@ -185,7 +186,14 @@ try {
     if (Get-Command Initialize-Preview28Scenario -CommandType Function -ErrorAction SilentlyContinue) {
         Initialize-Preview28Scenario
     }
-    foreach ($role in $Roles) { Start-Preview28Role $role }
+    $roleExecutable = Get-Command Get-Preview28RoleExecutable -CommandType Function -ErrorAction SilentlyContinue
+    foreach ($role in $Roles) {
+        if ($roleExecutable) {
+            Start-Preview28Role $role (& $roleExecutable $role)
+        } else {
+            Start-Preview28Role $role
+        }
+    }
     . (Join-Path $PSScriptRoot '../preview24/AcceptanceUi.ps1') -SessionFile $SessionFile -BaselineRoot $BaselineRoot
     . $commonUi
     Test-Preview28Scenario

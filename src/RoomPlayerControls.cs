@@ -55,13 +55,14 @@ namespace TwinPlay
             chrome = Find<Grid>("MovieChrome");
             videoArea.Children.Remove(chrome);
             overlay = new PlaybackOverlay(window, videoArea, chrome);
+            morePanel = Find<Border>("MorePanel");
+            Chat = new RoomChatOverlay(chrome, overlay.Window, (Style)window.FindResource("CinemaButton"), morePanel);
             windowChrome = new PlayerWindowChrome(window, overlay.Window, chrome);
             windowChrome.CaptionDragStarted += delegate { surfacePress = null; };
             sourceBar = Find<Grid>("SourceBar");
             sourceBar.RenderTransform = topControlsOffset;
             playbackBar.RenderTransform = bottomControlsOffset;
             sidebar = Find<Border>("MembersPanel");
-            morePanel = Find<Border>("MorePanel");
             roomFeedback = Find<Border>("RoomFeedback");
             audioButton = Find<Button>("AudioOptions");
             speakerIcon = Find<Path>("SpeakerIcon");
@@ -114,7 +115,8 @@ namespace TwinPlay
             chrome.PreviewMouseMove += delegate { OnPointerActivity(); };
             chrome.PreviewMouseDown += delegate(object sender, MouseButtonEventArgs args)
             {
-                bool doubleClick = args.ChangedButton == MouseButton.Left && args.ClickCount == 2 && surfaceClick;
+                bool doubleClick = args.ChangedButton == MouseButton.Left && args.ClickCount == 2 && surfaceClick &&
+                    !Chat.IsFromChat(args.OriginalSource as DependencyObject);
                 surfaceClick = false;
                 if (doubleClick)
                 {
@@ -174,6 +176,7 @@ namespace TwinPlay
         private void SetOfficialPage(bool open)
         {
             DismissPanels();
+            Chat.SetVideoActive(!open);
             SetControlsVisible(true, animate: false);
             chrome.Background = open ? Brushes.Transparent : SurfaceInput;
             windowChrome.SetOverlayClickThrough(open);
@@ -194,7 +197,7 @@ namespace TwinPlay
             lastPointer = position;
             if (web != null && web.Settings)
                 return;
-            if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !volumeControl.IsMouseOver &&
+            if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !Chat.HasFocus && !volumeControl.IsMouseOver &&
                 !morePanel.IsVisible && !danmakuPanel.IsVisible)
                 Keyboard.Focus(chrome);
             keyboardNavigation = false;
@@ -265,6 +268,18 @@ namespace TwinPlay
             if (web != null && web.Settings)
                 return;
             lastActivity = PlaybackState.Now;
+            bool playerFocused = (args.OriginalSource == chrome || args.OriginalSource == videoArea ||
+                args.OriginalSource == mainWindow) && !morePanel.IsVisible && !danmakuPanel.IsVisible && !sidebar.IsVisible;
+            if (Chat.HandleKey(args, playerFocused))
+            {
+                args.Handled = true;
+                return;
+            }
+            if (Chat.HasFocus)
+                return;
+            if (args.Key != Key.Escape && settingsPage == chatSettingsPage &&
+                (args.OriginalSource is TextBox || args.OriginalSource is Slider))
+                return;
             if (args.Key == Key.Tab)
             {
                 bool moveIntoOverlay = sender == mainWindow || !controlsVisible;
@@ -275,7 +290,7 @@ namespace TwinPlay
                     bool reverse = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
                     chrome.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
                     {
-                        if (!keyboardNavigation || !sourceBar.IsVisible)
+                        if (!keyboardNavigation || !sourceBar.IsVisible || Chat.HasFocus)
                             return;
                         if (!overlay.Window.IsActive)
                             overlay.Window.Activate();
@@ -359,6 +374,10 @@ namespace TwinPlay
             ShowPlaybackControls();
             switch (action)
             {
+                case "openChat":
+                    if (!morePanel.IsVisible && !danmakuPanel.IsVisible && !sidebar.IsVisible)
+                        Chat.OpenComposer();
+                    break;
                 case "playbackToggle": TogglePlayback(); break;
                 case "skipIntro":
                     if (CanOperate && state.SkipIntroSeconds > 0)
@@ -491,7 +510,8 @@ namespace TwinPlay
                 if (!(overlay.Window.IsActive || mainWindow.IsActive))
                     return;
                 overlay.Window.Activate();
-                Keyboard.Focus(chrome);
+                if (!Chat.HasFocus)
+                    Keyboard.Focus(chrome);
             }));
         }
 
@@ -520,10 +540,12 @@ namespace TwinPlay
         {
             // WPF can raise a move when focus or the element underneath a stationary cursor changes.
             lastPointer = CursorPosition();
-            if (chrome.IsKeyboardFocusWithin)
+            if (PlaybackBarHasFocus)
                 Keyboard.Focus(chrome);
             SetControlsVisible(false);
         }
+
+        private bool PlaybackBarHasFocus { get { return sourceBar.IsKeyboardFocusWithin || playbackBar.IsKeyboardFocusWithin; } }
 
         private void SetControlsVisible(bool visible, bool animate = true)
         {
@@ -583,7 +605,7 @@ namespace TwinPlay
             if (dragging || Mouse.Captured != null && chrome.IsMouseCaptureWithin || sourceBar.IsMouseOver ||
                 playbackBar.IsMouseOver || sidebar.IsVisible || morePanel.IsVisible || danmakuPanel.IsVisible || volumeFlyout.IsVisible ||
                 biliQualityMenu != null && biliQualityMenu.IsOpen ||
-                keyboardNavigation && chrome.IsKeyboardFocusWithin && !chrome.IsKeyboardFocused)
+                keyboardNavigation && PlaybackBarHasFocus)
             {
                 lastActivity = now;
                 return;

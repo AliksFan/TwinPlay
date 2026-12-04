@@ -12,12 +12,21 @@ namespace TwinPlay
         EpisodePlaylist, VideoEnded, ComparisonHeader, ComparisonChunk,
         AlignmentSource, AlignmentRequest, AlignmentCancel, AlignmentStatus,
         JoinedPlaylist, PlaylistRequest, PlaylistReply,
-        RelayHello, RelayResumed, RelayRoster, ResumeRejected, RoomHello, RoomRoster
+        RelayHello, RelayResumed, RelayRoster, ResumeRejected, RoomHello, RoomRoster,
+        ChatOpen = 31, ChatReady, ChatSubmit, ChatEntry,
+        UpgradeHello, UpgradeReady, UpgradeCommit, UpgradeBarrier, UpgradeRejected,
+        UpgradeVerify, UpgradeVerified, UpgradeActivate, UpgradeActivated, UpgradeAck, UpgradePromoted,
+        RoomRouteRoster, RelayAttemptsExhausted
     }
 
     internal static class Wire
     {
         private const int Version = 10;
+        // Old hosts echo the request as an ordinary clock sample.
+        public const double UpgradeProbe = -48170322;
+        public const double UpgradeCapability = -48170323;
+        public const double RouteStatusProbe = -48170324;
+        public const double RouteStatusCapability = -48170325;
         private const int MaxPayload = 4096;
         // A BV entry occupies 16 bytes, including the length-prefixed 12-character ID.
         private const int MaxPlaylistPayload = 16 * EpisodePlaylist.MaxSlots + 36;
@@ -86,7 +95,7 @@ namespace TwinPlay
             });
         }
 
-        public static byte[] RelayHello(Guid id, string name, Guid credential, bool resume, bool withPath = false)
+        public static byte[] RelayHello(Guid id, string name, Guid credential, bool resume, bool withPath = false, bool withWan = false)
         {
             return Encode(withPath ? Message.RoomHello : Message.RelayHello, output =>
             {
@@ -95,6 +104,8 @@ namespace TwinPlay
                 output.Write(name);
                 output.Write(credential.ToByteArray());
                 output.Write(resume);
+                if (withWan)
+                    output.Write((byte)1);
             });
         }
 
@@ -103,14 +114,42 @@ namespace TwinPlay
             return input.ReadInt32() == Version;
         }
 
+        public static byte[] UpgradeHello(Guid id, Guid credential)
+        {
+            return Encode(Message.UpgradeHello, output =>
+            {
+                output.Write(Version);
+                output.Write(id.ToByteArray());
+                output.Write(credential.ToByteArray());
+            });
+        }
+
+        public static byte[] UpgradeSignal(Message message, Guid challenge)
+        {
+            return Encode(message, output => output.Write(challenge.ToByteArray()));
+        }
+
+        public static void ReadUpgradeSignal(Stream stream, Message expected, Guid challenge)
+        {
+            using (var input = Read(stream))
+            {
+                if ((Message)input.ReadByte() != expected || ReadId(input) != challenge)
+                    throw new InvalidDataException("Unexpected upgrade confirmation.");
+                RequireEnd(input);
+            }
+        }
+
         public static Guid ReadId(BinaryReader input)
         {
             return new Guid(input.ReadBytes(16));
         }
 
-        public static byte[] Roster(Member[] members, bool relay = false, bool withPath = false)
+        public static byte[] Roster(Member[] members, bool relay = false, bool withPath = false, bool withWan = false,
+            bool withRouteStatus = false)
         {
-            return Encode(withPath ? Message.RoomRoster : relay ? Message.RelayRoster : Message.Roster, output =>
+            var message = withRouteStatus ? Message.RoomRouteRoster :
+                withPath ? Message.RoomRoster : relay ? Message.RelayRoster : Message.Roster;
+            return Encode(message, output =>
             {
                 output.Write((byte)members.Length);
                 foreach (var member in members)
@@ -124,12 +163,15 @@ namespace TwinPlay
                     if (relay || withPath)
                         output.Write(member.IsReconnecting);
                     if (withPath)
-                        output.Write((byte)member.Path);
+                        output.Write((byte)(member.Path == RoomPath.Wan && !withWan ? RoomPath.Relay : member.Path));
+                    if (withRouteStatus)
+                        output.Write(member.RelayAttemptsExhausted);
                 }
             });
         }
 
-        public static Member[] ReadRoster(BinaryReader input, Guid self, bool relay = false, bool withPath = false)
+        public static Member[] ReadRoster(BinaryReader input, Guid self, bool relay = false, bool withPath = false,
+            bool withRouteStatus = false)
         {
             int count = input.ReadByte();
             if (count < 2 || count > Room.Capacity)
@@ -153,9 +195,12 @@ namespace TwinPlay
                 if (reconnecting && (isHost || id == self))
                     throw new InvalidDataException("Invalid reconnecting member.");
                 var path = withPath ? (RoomPath)input.ReadByte() : RoomPath.Unknown;
-                if (withPath && (isHost ? path != RoomPath.Host : path < RoomPath.Loopback || path > RoomPath.Relay))
+                if (withPath && (isHost ? path != RoomPath.Host : path < RoomPath.Loopback || path > RoomPath.Wan))
                     throw new InvalidDataException("Invalid member path.");
-                members[i] = new Member(id, name, isHost, canControl, current, canShare, reconnecting, path);
+                bool exhausted = withRouteStatus && input.ReadBoolean();
+                if (exhausted && path != RoomPath.Relay)
+                    throw new InvalidDataException("Invalid relay attempt outcome.");
+                members[i] = new Member(id, name, isHost, canControl, current, canShare, reconnecting, path, exhausted);
             }
             if (!ids.Contains(self))
                 throw new InvalidDataException("Guest missing from roster.");

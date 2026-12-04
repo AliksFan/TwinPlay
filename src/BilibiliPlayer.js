@@ -51,7 +51,7 @@
                 !event.target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])') &&
                 !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
                 const action = { ' ': 'playbackToggle', ArrowLeft: 'seekBack', ArrowRight: 'seekForward',
-                    Escape: 'fullscreenExit', o: 'skipIntro', O: 'skipIntro' }[event.key];
+                    Escape: 'fullscreenExit', Enter: 'openChat', o: 'skipIntro', O: 'skipIntro' }[event.key];
                 if (action) post(action);
             }
             if (roomWatch && event.isTrusted && event.button === 0) {

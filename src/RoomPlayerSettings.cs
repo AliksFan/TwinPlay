@@ -75,6 +75,7 @@ namespace TwinPlay
                 ShowSettingsPage(offsetPage, "个人偏移", offsetSettings, offsetInput);
                 offsetInput.SelectAll();
             };
+            InitializeChatSettings();
         }
 
         private void ToggleMore(Control focus = null)
@@ -85,6 +86,7 @@ namespace TwinPlay
                 return;
             }
             CloseDanmaku();
+            Chat.HideComposer();
             sidebar.Visibility = Visibility.Collapsed;
             CloseVolumeFlyout();
             morePanel.Visibility = Visibility.Visible;
@@ -122,6 +124,7 @@ namespace TwinPlay
             if (settingsPage != page)
                 settingsPage.Visibility = Visibility.Collapsed;
             settingsPage = page;
+            Chat.SetPreview(page == chatSettingsPage);
             settingsFrom = from;
             settingsTitle.Text = title;
             backMore.Visibility = from == null ? Visibility.Collapsed : Visibility.Visible;

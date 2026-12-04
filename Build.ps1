@@ -1,12 +1,12 @@
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.1.0'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.2.0'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'TwinPlayBuild\LibVLCSharp'),
     [string]$DependencyManifest
 )
 
 $ErrorActionPreference = 'Stop'
 $target = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\','/')
-foreach ($version in 1..31 | ForEach-Object { "0.1.0-preview.$_" }) {
+foreach ($version in @("0.1.0") + @(1..31 | ForEach-Object { "0.1.0-preview.$_" })) {
     $baseline = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "dist\TwinPlay-$version"))
     if ($target -eq $baseline -or $target.StartsWith($baseline + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw "Use a separate output directory from TwinPlay $version."
@@ -108,7 +108,8 @@ $arguments = @('/nologo', '/utf8output', '/codepage:65001', '/optimize+', '/targ
     "/resource:$src\BilibiliDialog.xaml,TwinPlay.BilibiliDialog.xaml",
     "/resource:$src\BilibiliLoginWindow.xaml,TwinPlay.BilibiliLoginWindow.xaml",
     "/resource:$src\FrameAlignment.xaml,TwinPlay.FrameAlignment.xaml",
-    "/resource:$src\BilibiliPlayer.js,TwinPlay.BilibiliPlayer.js") + $references + $sources.FullName
+    "/resource:$src\BilibiliPlayer.js,TwinPlay.BilibiliPlayer.js",
+    "/resource:$src\WanRoom.js,TwinPlay.WanRoom.js") + $references + $sources.FullName
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Enable-RadminHost.ps1') -Destination (Split-Path -Parent $output)

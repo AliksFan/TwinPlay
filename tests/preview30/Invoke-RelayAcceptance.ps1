@@ -2,21 +2,34 @@ param(
     [Parameter(Mandatory)][string]$PackageManifest,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$FixtureDirectory,
-    [ValidateSet('RelayLocal','RelayBilibili','RelayPublic','Radmin','RoomCodeLocal','RoomCodeBilibili')][string]$Case = 'RelayLocal',
+    [ValidateSet('RelayLocal','RelayBilibili','RelayPublic','Radmin','RoomCodeLocal','RoomCodeBilibili','RoomCodeRoutes','RoomCodeRouteCompatibility','RoomCodeWan','RoomCodeEcsFirst')][string]$Case = 'RelayLocal',
     [string]$Python,
     [string]$OpenSsl,
     [string]$VlcDirectory,
-    [string]$BaselineRoot = (Join-Path $PSScriptRoot '../..')
+    [string]$BaselineRoot = (Join-Path $PSScriptRoot '../..'),
+    [string]$ExpectedVersion,
+    [string]$DirectoryServer,
+    [string]$LegacyClient
 )
 
 $ErrorActionPreference = 'Stop'
 $roomCode = $Case -like 'RoomCode*'
+$mixedRoom = $roomCode -and $Case -notin 'RoomCodeBilibili','RoomCodeWan','RoomCodeEcsFirst'
 $environment = @{}
 $variables = 'TWINPLAY_RELAY_HOST','TWINPLAY_RELAY_PORT','TWINPLAY_RELAY_CERT_SHA256',
-    'TP30_TEST_PYTHON','TP30_TEST_CERT','TP30_TEST_KEY'
+    'TP30_TEST_PYTHON','TP30_TEST_CERT','TP30_TEST_KEY','TP31_TEST_DIRECTORY_SERVER','TP31_TEST_LEGACY_CLIENT'
 foreach ($name in $variables) { $environment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $tls = $null
 try {
+    $env:TP31_TEST_LEGACY_CLIENT = if ($LegacyClient) { (Get-Item -LiteralPath $LegacyClient).FullName }
+    $env:TP31_TEST_DIRECTORY_SERVER = if ($DirectoryServer) {
+        $serverFile = Get-Item -LiteralPath $DirectoryServer
+        if ($serverFile.PSIsContainer -or $serverFile.Name -cne 'server.py') { throw 'Pass the path to the comparison server.py.' }
+        $serverFile.FullName
+    }
+    if (!$ExpectedVersion) {
+        $ExpectedVersion = if ($roomCode) { '0.2.0' } else { '0.1.0-preview.30' }
+    }
     if ($roomCode -or $Case -in 'RelayLocal','RelayBilibili') {
         if (!$Python -or !$OpenSsl) { throw 'Pass Python and OpenSSL executable paths for the loopback relay.' }
         $tls = (New-Item -ItemType Directory -Path "$OutputDirectory-tls").FullName
@@ -40,13 +53,18 @@ try {
     if ($Case -eq 'RelayPublic' -and (!$env:TWINPLAY_RELAY_HOST -or !$env:TWINPLAY_RELAY_PORT)) {
         throw 'Set the public relay configuration in the isolated process environment.'
     }
+    $scenario = switch ($Case) {
+        'RoomCodeEcsFirst' { Join-Path $PSScriptRoot '../room-code/Test-EcsFirst.ps1'; break }
+        { $roomCode } { Join-Path $PSScriptRoot '../room-code/Test-RoomCode.ps1' }
+        default { Join-Path $PSScriptRoot 'Test-RelayRoom.ps1' }
+    }
     $spec = @{
         PackageManifest=$PackageManifest; OutputDirectory=$OutputDirectory; FixtureDirectory=$FixtureDirectory
-        ScenarioScript=$(if ($roomCode) { Join-Path $PSScriptRoot '../room-code/Test-RoomCode.ps1' } else { Join-Path $PSScriptRoot 'Test-RelayRoom.ps1' })
+        ScenarioScript=$scenario
         BaselineRoot=$BaselineRoot; Case=$Case
-        ExpectedVersion=$(if ($roomCode) { '0.1.0' } else { '0.1.0-preview.30' })
-        TimeoutSeconds=$(if ($Case -eq 'RoomCodeLocal') { 410 } else { 260 })
-        Roles=$(switch ($Case) { RoomCodeLocal { @('host','guest','observer','newcomer') } RelayLocal { @('host','guest','observer') } default { @('host','guest') } })
+        ExpectedVersion=$ExpectedVersion
+        TimeoutSeconds=$(if ($Case -eq 'RoomCodeLocal' -or $LegacyClient) { 410 } else { 260 })
+        Roles=$(if ($mixedRoom) { @('host','guest','observer','newcomer') } elseif ($Case -in 'RelayLocal','RoomCodeWan','RoomCodeEcsFirst') { @('host','guest','observer') } else { @('host','guest') })
         Network=$(if ($roomCode) { 'RoomCode' } elseif ($Case -eq 'Radmin') { 'Radmin' } else { 'Relay' })
     }
     if ($VlcDirectory) { $spec.VlcDirectory = $VlcDirectory }

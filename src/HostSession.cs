@@ -22,6 +22,9 @@ namespace TwinPlay
         private readonly HashSet<Peer> connections = new HashSet<Peer>();
         private readonly Dictionary<Guid, Peer> guests = new Dictionary<Guid, Peer>();
         private readonly Dictionary<Guid, ResumableMember> resumableMembers = new Dictionary<Guid, ResumableMember>();
+        private readonly Dictionary<Guid, ChatMember> chatMembers = new Dictionary<Guid, ChatMember>();
+        private readonly RoomChatHistory chatHistory = new RoomChatHistory();
+        private readonly Action<HostSession, RoomChatEntry> chatReceived;
         private readonly Action<HostSession, Member[]> changed;
         private readonly Action<HostSession, PlaybackState> playbackChanged;
         private readonly Action<HostSession, MemberLatency[]> latenciesChanged;
@@ -33,12 +36,15 @@ namespace TwinPlay
         public HostSession(IPAddress address, Guid id, string name, EpisodePlaylist initialEpisodes, PlaybackState initialPlayback,
             Action<HostSession, Member[]> changed,
             Action<HostSession, PlaybackState> playbackChanged, Action<HostSession, MemberLatency[]> latenciesChanged,
-            Action<HostSession, AlignmentJob> alignmentRequested, RelayHostTransport relay = null, DirectRoomHost direct = null)
+            Action<HostSession, AlignmentJob> alignmentRequested, RelayHostTransport relay = null, DirectRoomHost direct = null,
+            Action<HostSession, RoomChatEntry> chatReceived = null)
         {
             this.changed = changed;
             this.playbackChanged = playbackChanged;
             this.latenciesChanged = latenciesChanged;
             this.alignmentRequested = alignmentRequested;
+            this.chatReceived = chatReceived;
+            chatMembers.Add(id, new ChatMember(name, 0));
             this.relay = relay;
             this.direct = direct;
             room = new Room(id, name, initialEpisodes, initialPlayback);
@@ -63,12 +69,22 @@ namespace TwinPlay
 
         public void AcceptRelay(Stream stream)
         {
+            AcceptStream(stream, RoomPath.Relay, "relay");
+        }
+
+        public void AcceptWan(WanRoomStream stream)
+        {
+            AcceptStream(stream, RoomPath.Wan, stream.Endpoint);
+        }
+
+        private void AcceptStream(Stream stream, RoomPath path, string endpoint)
+        {
             lock (gate)
             {
                 if (ended || connections.Count >= MaxConnections)
                     stream.Dispose();
                 else
-                    StartPeer(new Peer(this, stream));
+                    StartPeer(new Peer(this, stream, path, endpoint));
             }
         }
 
@@ -114,6 +130,47 @@ namespace TwinPlay
         {
             connections.Add(peer);
             Network.StartWorker(peer.Read);
+        }
+
+        private void PrepareUpgrade(Peer candidate, Guid id, Guid credential)
+        {
+            Peer original;
+            PathUpgrade upgrade;
+            byte[] roster;
+            byte[] playback;
+            lock (gate)
+            {
+                if (ended || !guests.TryGetValue(id, out original) || original.Path != RoomPath.Relay ||
+                    !original.UpgradeProbed || !resumableMembers[id].Authenticates(credential))
+                    throw new InvalidDataException("Upgrade requires an active authenticated relay member.");
+
+                upgrade = candidate.TakeUpgrade();
+                original.OfferUpgrade(upgrade);
+                var members = MembersWithPaths();
+                for (int i = 0; i < members.Length; i++)
+                    if (members[i].Id == id)
+                        members[i] = members[i].WithPath(upgrade.Path);
+                roster = Wire.Roster(members, withPath: true, withWan: true);
+                playback = Wire.Playback(PlaybackSnapshot());
+            }
+
+            // The preview is read on the candidate. Only the original stream can commit its challenge.
+            try
+            {
+                upgrade.Write(Wire.Encode(Message.UpgradeReady, output =>
+                {
+                    output.Write(upgrade.Challenge.ToByteArray());
+                    output.Write((byte)upgrade.Path);
+                }));
+                upgrade.Write(roster);
+                upgrade.Write(playback);
+            }
+            catch
+            {
+                lock (gate)
+                    original.DropUpgrade(upgrade);
+                throw;
+            }
         }
 
         private Message? Admit(Peer peer, Guid id, string name, Guid credential, bool resume)
@@ -162,11 +219,13 @@ namespace TwinPlay
                     previous.Cancel();
                 }
 
+                if (!returning)
+                    chatMembers[id] = new ChatMember(name, chatHistory.Count);
                 peer.Id = id;
                 peer.JoinedAt = PlaybackState.Now;
                 guests[id] = peer;
                 RoomLog.Write((previous != null ? "HOST_REPLACE " : returning ? "HOST_REATTACH " : "HOST_JOIN ") + peer.Endpoint);
-                RoomLog.Write("HOST_MEMBER_PATH path=" + peer.Path);
+                RoomLog.Write("HOST_MEMBER_PATH path=" + peer.Path + " member=" + id.ToString("N"));
                 peer.Queue(resume ? Wire.Encode(Message.RelayResumed) : Wire.Encode(Message.JoinedPlaylist, playlist.Write));
                 PublishRoster();
                 if (room.Playback != before)
@@ -203,6 +262,7 @@ namespace TwinPlay
                     else
                     {
                         resumableMembers.Remove(peer.Id);
+                        chatMembers.Remove(peer.Id);
                         room.Leave(peer.Id);
                         RoomLog.Write("HOST_LEFT " + peer.Endpoint);
                     }
@@ -220,7 +280,9 @@ namespace TwinPlay
                 if (member.IsHost)
                     return member.WithPath(RoomPath.Host);
                 ResumableMember prior;
-                return member.WithPath(resumableMembers.TryGetValue(member.Id, out prior) ? prior.Path : RoomPath.Radmin);
+                return resumableMembers.TryGetValue(member.Id, out prior)
+                    ? member.WithPath(prior.Path, prior.RelayAttemptsExhausted)
+                    : member.WithPath(RoomPath.Radmin);
             }).ToArray();
         }
 
@@ -228,11 +290,18 @@ namespace TwinPlay
         private void PublishRoster()
         {
             var members = MembersWithPaths();
+            byte[] routeStatus = null;
+            byte[] pathsWithWan = null;
             byte[] paths = null;
             byte[] legacy = null;
             foreach (var peer in guests.Values)
             {
-                if (peer.HasPaths)
+                if (peer.HasRouteStatus)
+                    peer.Queue(routeStatus ?? (routeStatus = Wire.Roster(members, withPath: true, withWan: true,
+                        withRouteStatus: true)));
+                else if (peer.HasWan)
+                    peer.Queue(pathsWithWan ?? (pathsWithWan = Wire.Roster(members, withPath: true, withWan: true)));
+                else if (peer.HasPaths)
                     peer.Queue(paths ?? (paths = Wire.Roster(members, withPath: true)));
                 else
                     peer.Queue(legacy ?? (legacy = Wire.Roster(members, relay: peer.Resumable)));
@@ -258,6 +327,7 @@ namespace TwinPlay
                 var ping = Wire.Encode(Message.Ping, output => output.Write(now));
                 foreach (var peer in guests.Values)
                 {
+                    peer.ExpireUpgrade(now);
                     peer.Queue(packet);
                     peer.Queue(latencyPacket);
                     peer.QueuePing(now, ping);
@@ -276,6 +346,7 @@ namespace TwinPlay
             foreach (var id in expired)
             {
                 resumableMembers.Remove(id);
+                chatMembers.Remove(id);
                 room.Leave(id);
             }
             PublishRoster();
@@ -322,6 +393,46 @@ namespace TwinPlay
         {
             Peer current;
             return !ended && guests.TryGetValue(peer.Id, out current) && current == peer;
+        }
+
+        public bool SendChat(Guid token, string text)
+        {
+            lock (gate)
+            {
+                if (ended)
+                    return false;
+                PublishChat(room.HostId, token, RoomChatEntry.Normalize(text));
+                return true;
+            }
+        }
+
+        private void OpenChat(Peer peer, int lastSequence)
+        {
+            lock (gate)
+            {
+                if (!IsCurrent(peer))
+                    return;
+                if (!peer.ChatProbed || peer.ChatOpen || lastSequence < 0 || lastSequence > chatHistory.Count)
+                    throw new InvalidDataException("Invalid chat subscription.");
+                int cursor = Math.Max(lastSequence, chatMembers[peer.Id].Start);
+                peer.OpenChat(chatHistory, cursor);
+            }
+        }
+
+        private void PublishChat(Guid id, Guid token, string text)
+        {
+            var member = chatMembers[id];
+            if (token == Guid.Empty)
+                throw new InvalidDataException("Invalid chat token.");
+            if (!member.Tokens.Add(token))
+                return;
+            var entry = new RoomChatEntry(chatHistory.Count + 1, DateTimeOffset.UtcNow, id, token, member.Name, text);
+            chatHistory.Append(entry.Encode());
+            foreach (var peer in guests.Values)
+                if (peer.ChatOpen)
+                    peer.WakeChat();
+            if (chatReceived != null)
+                chatReceived(this, entry);
         }
 
         private void ApplyPlayback(Guid id, PlaybackAction action, double value, long episodeRun, string actor)
@@ -476,6 +587,7 @@ namespace TwinPlay
                 }
                 guests.Clear();
                 resumableMembers.Clear();
+                chatMembers.Clear();
             }
 
             var timer = Stopwatch.StartNew();
@@ -492,11 +604,25 @@ namespace TwinPlay
             RoomLog.Write("HOST_ENDED");
         }
 
+        private sealed class ChatMember
+        {
+            public readonly string Name;
+            public readonly int Start;
+            public readonly HashSet<Guid> Tokens = new HashSet<Guid>();
+
+            public ChatMember(string name, int start)
+            {
+                Name = name;
+                Start = start;
+            }
+        }
+
         private sealed class ResumableMember
         {
             private readonly byte[] credential;
             public readonly EpisodePlaylist InitialPlaylist;
             public RoomPath Path;
+            public bool RelayAttemptsExhausted;
             public double ExpiresAt = double.PositiveInfinity;
 
             public ResumableMember(Guid credential, EpisodePlaylist initialPlaylist, RoomPath path)
@@ -516,22 +642,70 @@ namespace TwinPlay
             }
         }
 
+        private sealed class PathUpgrade
+        {
+            public readonly Guid Challenge = Guid.NewGuid();
+            public readonly double ExpiresAt = PlaybackState.Now + Network.ReadTimeout / 1000.0;
+            public readonly Stream Stream;
+            public readonly RoomPath Path;
+            public readonly string Endpoint;
+            public byte[] Barrier;
+
+            public PathUpgrade(Stream stream, RoomPath path, string endpoint)
+            {
+                Stream = stream;
+                Path = path;
+                Endpoint = endpoint;
+            }
+
+            public void Write(byte[] packet) { Stream.Write(packet, 0, packet.Length); }
+
+            public double Verify()
+            {
+                // The relay marker must reach the guest before it can start this exchange.
+                using (var deadline = new CancellationTokenSource(14000))
+                using (deadline.Token.Register(Stream.Dispose))
+                {
+                    Wire.ReadUpgradeSignal(Stream, Message.UpgradeVerify, Challenge);
+                    Write(Wire.UpgradeSignal(Message.UpgradeVerified, Challenge));
+                    Wire.ReadUpgradeSignal(Stream, Message.UpgradeActivate, Challenge);
+                    double tick = PlaybackState.Now;
+                    Write(Wire.Encode(Message.UpgradeActivated, output =>
+                    {
+                        output.Write(Challenge.ToByteArray());
+                        output.Write(tick);
+                    }));
+                    Wire.ReadUpgradeSignal(Stream, Message.UpgradeAck, Challenge);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    Write(Wire.UpgradeSignal(Message.UpgradePromoted, Challenge));
+                    return tick;
+                }
+            }
+        }
+
         private sealed class Peer
         {
             private readonly HostSession host;
-            private readonly TcpClient client;
+            private TcpClient client;
             private readonly bool secureDirect;
             private readonly RoomOutbox outgoing = new RoomOutbox();
-            private Stream stream;
+            private readonly ManualResetEventSlim switched = new ManualResetEventSlim();
+            private Stream stream, retiredStream;
+            private PathUpgrade upgrade;
             private int cancelled;
             private double? pingSent;
             private double? lastPong;
             private int roundTrip = MemberLatency.Measuring;
             public double NextAlignment;
             public AlignmentJob Alignment;
-            public readonly string Endpoint;
-            public readonly RoomPath Path;
+            public string Endpoint { get; private set; }
+            public RoomPath Path { get; private set; }
             public bool HasPaths { get; private set; }
+            public bool ChatProbed { get; private set; }
+            public bool ChatOpen { get; private set; }
+            public bool HasWan { get; private set; }
+            public bool HasRouteStatus { get; private set; }
+            public bool UpgradeProbed { get; private set; }
             public bool Resumable { get { return secureDirect || client == null; } }
             public readonly ManualResetEventSlim WriterDone = new ManualResetEventSlim();
             public Guid Id;
@@ -546,12 +720,12 @@ namespace TwinPlay
                 Endpoint = endpoint.ToString();
             }
 
-            public Peer(HostSession host, Stream stream)
+            public Peer(HostSession host, Stream stream, RoomPath path, string endpoint)
             {
                 this.host = host;
                 this.stream = stream;
-                Path = RoomPath.Relay;
-                Endpoint = "relay";
+                Path = path;
+                Endpoint = endpoint;
             }
 
             public void Queue(byte[] packet)
@@ -560,10 +734,124 @@ namespace TwinPlay
                     Cancel();
             }
 
+            public PathUpgrade TakeUpgrade()
+            {
+                var candidate = new PathUpgrade(stream, Path, Endpoint);
+                stream = null;
+                client = null; // The authenticated stream owns the TCP socket.
+                return candidate;
+            }
+
+            public void OfferUpgrade(PathUpgrade candidate)
+            {
+                DropUpgrade(upgrade);
+                upgrade = candidate;
+            }
+
+            public void DropUpgrade(PathUpgrade candidate)
+            {
+                if (candidate != null && upgrade == candidate && candidate.Barrier == null)
+                {
+                    upgrade = null;
+                    candidate.Stream.Dispose();
+                }
+            }
+
+            public void ExpireUpgrade(double now)
+            {
+                if (upgrade != null && upgrade.ExpiresAt <= now)
+                    DropUpgrade(upgrade);
+            }
+
+            private void CommitUpgrade(Guid challenge)
+            {
+                lock (host.gate)
+                {
+                    if (!host.IsCurrent(this))
+                        return;
+                    ExpireUpgrade(PlaybackState.Now);
+                    if (Path != RoomPath.Relay || upgrade == null || upgrade.Challenge != challenge || upgrade.Barrier != null)
+                    {
+                        Queue(Wire.UpgradeSignal(Message.UpgradeRejected, challenge));
+                        return;
+                    }
+                    // The writer drains old replies up to the barrier. Future packets stay
+                    // queued until the candidate verifies or the writer rolls back to ECS.
+                    switched.Reset();
+                    upgrade.Barrier = Wire.UpgradeSignal(Message.UpgradeBarrier, challenge);
+                    Queue(upgrade.Barrier);
+                }
+            }
+
+            private void SwitchAfter(byte[] packet)
+            {
+                PathUpgrade next;
+                lock (host.gate)
+                {
+                    if (upgrade == null || !ReferenceEquals(packet, upgrade.Barrier))
+                        return;
+                    next = upgrade;
+                }
+                double tick;
+                try
+                {
+                    tick = next.Verify();
+                }
+                catch (Exception error)
+                {
+                    if (!DirectRoomHost.IsDirectError(error) && !(error is OperationCanceledException))
+                        throw;
+                    lock (host.gate)
+                        if (upgrade == next)
+                            upgrade = null;
+                    next.Stream.Dispose();
+                    if (Volatile.Read(ref cancelled) == 0)
+                    {
+                        RoomLog.Write("HOST_UPGRADE_ROLLBACK path=" + next.Path + " " + error.GetType().Name);
+                        WritePacket(Wire.UpgradeSignal(Message.UpgradeRejected, next.Challenge));
+                    }
+                    switched.Set();
+                    return;
+                }
+                lock (host.gate)
+                {
+                    if (upgrade != next)
+                        return;
+                    retiredStream = stream;
+                    stream = next.Stream;
+                    Endpoint = next.Endpoint;
+                    Path = next.Path;
+                    upgrade = null;
+                    if (host.IsCurrent(this))
+                    {
+                        var member = host.resumableMembers[Id];
+                        member.Path = Path;
+                        member.RelayAttemptsExhausted = false;
+                        host.PublishRoster();
+                        QueuePing(tick, Wire.Encode(Message.Ping, output => output.Write(tick)));
+                    }
+                    RoomLog.Write("HOST_MEMBER_PATH path=" + Path + " member=" + Id.ToString("N") + " upgrade=true");
+                    switched.Set();
+                }
+            }
+
             public bool QueueImages(byte[][][] packets)
             {
                 return outgoing.QueueImages(packets);
             }
+
+            public void OpenChat(RoomChatHistory history, int cursor)
+            {
+                ChatOpen = true;
+                Queue(Wire.Encode(Message.ChatReady, output =>
+                {
+                    output.Write(cursor);
+                    output.Write(history.Count);
+                }));
+                outgoing.StartChat(history, cursor);
+            }
+
+            public void WakeChat() { outgoing.WakeChat(); }
 
             public void StopAlignment()
             {
@@ -600,6 +888,8 @@ namespace TwinPlay
 
             public void Finish(byte[] packet)
             {
+                if (upgrade != null)
+                    upgrade.Stream.Dispose();
                 StopAlignment();
                 Queue(packet);
                 outgoing.Complete();
@@ -607,14 +897,60 @@ namespace TwinPlay
 
             public void Cancel()
             {
-                if (Interlocked.Exchange(ref cancelled, 1) != 0)
-                    return;
-                StopAlignment();
-                if (client != null)
-                    client.Close();
-                if (stream != null)
-                    stream.Dispose();
-                outgoing.Complete();
+                lock (host.gate)
+                {
+                    if (Interlocked.Exchange(ref cancelled, 1) != 0)
+                        return;
+                    StopAlignment();
+                    if (client != null)
+                        client.Close();
+                    if (stream != null)
+                        stream.Dispose();
+                    CloseRetiredStream();
+                    if (upgrade != null)
+                    {
+                        upgrade.Stream.Dispose();
+                        upgrade = null;
+                    }
+                    switched.Set();
+                    outgoing.Complete();
+                }
+            }
+
+            private void CloseRetiredStream()
+            {
+                var old = Interlocked.Exchange(ref retiredStream, null);
+                if (old != null)
+                    old.Dispose();
+            }
+
+            private BinaryReader ReadRoomPacket()
+            {
+                while (true)
+                {
+                    var active = stream;
+                    try
+                    {
+                        var packet = Wire.Read(active);
+                        if (active == stream)
+                            CloseRetiredStream();
+                        return packet;
+                    }
+                    catch (Exception error)
+                    {
+                        if (!Network.IsConnectionError(error))
+                            throw;
+                        bool pending;
+                        lock (host.gate)
+                            pending = upgrade != null && upgrade.Barrier != null;
+                        if (pending)
+                            switched.Wait();
+                        if (active == stream)
+                            throw;
+                        // The guest has consumed the old barrier and closed ECS. Continue on
+                        // the candidate with the same peer, including its existing outbox.
+                    }
+                }
             }
 
             public void Read()
@@ -636,8 +972,21 @@ namespace TwinPlay
                     using (var hello = Wire.Read(stream))
                     {
                         var message = (Message)hello.ReadByte();
+                        if (message == Message.UpgradeHello && (secureDirect || Path == RoomPath.Wan))
+                        {
+                            if (!Wire.IsCompatible(hello))
+                                return;
+                            var memberId = Wire.ReadId(hello);
+                            var memberCredential = Wire.ReadId(hello);
+                            Wire.RequireEnd(hello);
+                            Network.SetStreamTimeouts(stream, Network.ReadTimeout);
+                            host.PrepareUpgrade(this, memberId, memberCredential);
+                            return;
+                        }
+                        if (secureDirect || Path == RoomPath.Wan)
+                            throw new InvalidDataException("Direct room streams require an upgrade.");
                         HasPaths = message == Message.RoomHello && Resumable;
-                        if (!HasPaths && (secureDirect || message != (Resumable ? Message.RelayHello : Message.Hello)))
+                        if (!HasPaths && message != (Resumable ? Message.RelayHello : Message.Hello))
                             throw new InvalidDataException("Hello required.");
                         if (!Wire.IsCompatible(hello))
                         {
@@ -648,6 +997,12 @@ namespace TwinPlay
                         var name = Member.ValidateName(hello.ReadString());
                         var credential = Resumable ? Wire.ReadId(hello) : Guid.Empty;
                         bool resume = Resumable && hello.ReadBoolean();
+                        if (HasPaths && hello.BaseStream.Position < hello.BaseStream.Length)
+                        {
+                            if (hello.ReadByte() != 1)
+                                throw new InvalidDataException("Invalid room capability.");
+                            HasWan = true;
+                        }
                         Wire.RequireEnd(hello);
                         var rejection = host.Admit(this, id, name, credential, resume);
                         if (rejection.HasValue)
@@ -660,9 +1015,32 @@ namespace TwinPlay
                     Network.SetStreamTimeouts(stream, Network.ReadTimeout);
                     while (true)
                     {
-                        using (var input = Wire.Read(stream))
+                        using (var input = ReadRoomPacket())
                         {
                             var message = (Message)input.ReadByte();
+                            if (message == Message.UpgradeCommit && UpgradeProbed)
+                            {
+                                var challenge = Wire.ReadId(input);
+                                Wire.RequireEnd(input);
+                                CommitUpgrade(challenge);
+                                continue;
+                            }
+                            if (message == Message.RelayAttemptsExhausted && HasRouteStatus)
+                            {
+                                var tick = Wire.ReadClock(input);
+                                Wire.RequireEnd(input);
+                                lock (host.gate)
+                                {
+                                    ResumableMember member;
+                                    if (host.IsCurrent(this) && Path == RoomPath.Relay && tick == JoinedAt &&
+                                        host.resumableMembers.TryGetValue(Id, out member) && !member.RelayAttemptsExhausted)
+                                    {
+                                        member.RelayAttemptsExhausted = true;
+                                        host.PublishRoster();
+                                    }
+                                }
+                                continue;
+                            }
                             if (message == Message.PlaybackRequest)
                             {
                                 double value;
@@ -709,12 +1087,31 @@ namespace TwinPlay
                                 Wire.RequireEnd(input);
                                 lock (host.gate)
                                 {
-                                    if (!host.ended && !outgoing.IsCompleted)
+                                    if (host.IsCurrent(this) && !outgoing.IsCompleted)
+                                    {
+                                        if (sent == RoomChatEntry.CapabilityProbe)
+                                            ChatProbed = true;
+                                        if (sent == Wire.UpgradeProbe && HasPaths && Path == RoomPath.Relay)
+                                        {
+                                            UpgradeProbed = true;
+                                            HasWan = true;
+                                        }
+                                        if (sent == Wire.RouteStatusProbe && HasPaths)
+                                            HasRouteStatus = true;
                                         Queue(Wire.Encode(Message.ClockReply, output =>
                                         {
                                             output.Write(sent);
-                                            output.Write(PlaybackState.Now);
+                                            output.Write(sent == RoomChatEntry.CapabilityProbe
+                                                ? RoomChatEntry.CapabilityReply : sent == Wire.UpgradeProbe && UpgradeProbed
+                                                    ? Wire.UpgradeCapability : sent == Wire.RouteStatusProbe && HasRouteStatus
+                                                        ? Wire.RouteStatusCapability : PlaybackState.Now);
                                         }));
+                                        if (sent == Wire.RouteStatusProbe && HasRouteStatus)
+                                            Queue(Wire.Roster(host.MembersWithPaths(), withPath: true, withWan: true,
+                                                withRouteStatus: true));
+                                        else if (sent == Wire.UpgradeProbe && UpgradeProbed && !HasRouteStatus)
+                                            Queue(Wire.Roster(host.MembersWithPaths(), withPath: true, withWan: true));
+                                    }
                                 }
                                 continue;
                             }
@@ -737,6 +1134,27 @@ namespace TwinPlay
                                 lock (host.gate)
                                     if (host.IsCurrent(this) && Alignment != null && Alignment.Request.Id == id)
                                         StopAlignment();
+                                continue;
+                            }
+                            if (message == Message.ChatOpen)
+                            {
+                                int lastSequence = input.ReadInt32();
+                                Wire.RequireEnd(input);
+                                host.OpenChat(this, lastSequence);
+                                continue;
+                            }
+                            if (message == Message.ChatSubmit)
+                            {
+                                if (!ChatOpen)
+                                    throw new InvalidDataException("Chat subscription required.");
+                                var token = Wire.ReadId(input);
+                                string text;
+                                try { text = RoomChatEntry.Normalize(input.ReadString()); }
+                                catch (ArgumentException) { throw new InvalidDataException("Invalid chat text."); }
+                                Wire.RequireEnd(input);
+                                lock (host.gate)
+                                    if (host.IsCurrent(this))
+                                        host.PublishChat(Id, token, text);
                                 continue;
                             }
                             Wire.RequireEnd(input);
@@ -765,9 +1183,15 @@ namespace TwinPlay
                 try
                 {
                     for (var packet = outgoing.Take(); packet != null; packet = outgoing.Take())
+                    {
                         WritePacket(packet);
+                        if (packet[sizeof(int)] == (byte)Message.UpgradeBarrier)
+                            SwitchAfter(packet);
+                    }
                     if (Volatile.Read(ref cancelled) == 0)
                     {
+                        if (Path == RoomPath.Wan)
+                            stream.Flush();
                         if (client != null)
                             client.Client.Shutdown(SocketShutdown.Send);
                         RoomLog.Write("HOST_SENT_ENDED " + Endpoint);

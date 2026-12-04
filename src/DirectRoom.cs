@@ -17,6 +17,12 @@ namespace TwinPlay
 {
     internal sealed class RoomInterface
     {
+        // The isolated acceptance runner simulates Radmin on a real loopback TCP stream.
+        // It requires an explicit localhost directory and a test certificate pin.
+        private static readonly bool SimulateRadmin =
+            Environment.GetEnvironmentVariable("TWINPLAY_TEST_RADMIN_LOOPBACK") == "1" &&
+            Environment.GetEnvironmentVariable("TWINPLAY_RELAY_HOST") == "127.0.0.1" &&
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TWINPLAY_RELAY_CERT_SHA256"));
         public readonly RoomPath Path;
         public readonly IPAddress Address;
         private readonly byte[] mask;
@@ -32,6 +38,8 @@ namespace TwinPlay
 
         public static IEnumerable<RoomInterface> Active()
         {
+            if (SimulateRadmin)
+                return new[] { new RoomInterface(RoomPath.Radmin, IPAddress.Loopback, null, 0) };
             var available = new List<RoomInterface> { new RoomInterface(RoomPath.Loopback, IPAddress.Loopback, null, 0) };
             try
             {
@@ -71,7 +79,7 @@ namespace TwinPlay
             if (path == RoomPath.Loopback)
                 return address.Equals(IPAddress.Loopback);
             if (path == RoomPath.Radmin)
-                return Network.IsRadminAddress(address);
+                return Network.IsRadminAddress(address) || SimulateRadmin && address.Equals(IPAddress.Loopback);
             if (path != RoomPath.Lan)
                 return false;
             var octets = address.GetAddressBytes();
@@ -84,8 +92,8 @@ namespace TwinPlay
         {
             if (!IsCandidate(Path, remote))
                 return false;
-            if (Path == RoomPath.Loopback)
-                return true;
+            if (Address.Equals(IPAddress.Loopback))
+                return remote.Equals(IPAddress.Loopback);
             if (Address.Equals(remote))
                 return false;
             var remoteBytes = remote.GetAddressBytes();
@@ -104,7 +112,7 @@ namespace TwinPlay
 
         public void Bind(TcpClient client)
         {
-            if (Path != RoomPath.Loopback)
+            if (!Address.Equals(IPAddress.Loopback))
             {
                 const SocketOptionName ipUnicastInterface = (SocketOptionName)31;
                 client.Client.SetSocketOption(SocketOptionLevel.IP, ipUnicastInterface, IPAddress.HostToNetworkOrder((int)index));
@@ -149,7 +157,8 @@ namespace TwinPlay
     {
         public const int MaxCandidates = 12;
         public const int SecretLength = 32;
-        private const byte Version = 1;
+        // Version 1 clients dial directly before admission. Version 2 is for upgrades only.
+        private const byte Version = 2;
         private readonly byte[] pin;
         private readonly byte[] capability;
         public readonly Candidate[] Candidates;
@@ -301,7 +310,7 @@ namespace TwinPlay
                 foreach (var adapter in adapters.Where(a => a.Path != RoomPath.Lan).Take(4)
                     .Concat(adapters.Where(a => a.Path == RoomPath.Lan).Take(8)))
                 {
-                    var port = adapter.Path == RoomPath.Loopback ? 0 : Network.Port;
+                    var port = adapter.Address.Equals(IPAddress.Loopback) ? 0 : Network.Port;
                     var socket = new TcpListener(adapter.Address, port);
                     try
                     {
@@ -408,12 +417,11 @@ namespace TwinPlay
     {
         private const int BudgetMilliseconds = 5500;
 
-        public static Stream Open(byte[] bytes, CancellationToken stop, out RoomPath path)
+        public static bool TryUpgrade(byte[] bytes, CancellationToken stop, Func<Stream, RoomPath, int, bool> upgrade)
         {
-            path = RoomPath.Unknown;
             var descriptor = DirectRoomDescriptor.Decode(bytes);
             if (descriptor == null)
-                return null;
+                return false;
             var adapters = RoomInterface.Active().ToArray();
             var elapsed = Stopwatch.StartNew();
             foreach (var hop in new[] { RoomPath.Loopback, RoomPath.Lan, RoomPath.Radmin })
@@ -434,11 +442,22 @@ namespace TwinPlay
                     var stream = TryOpen(descriptor, route.Adapter, route.Endpoint, stop, timeout);
                     if (stream == null)
                         continue;
-                    path = hop;
-                    return stream;
+                    bool taken = false;
+                    try
+                    {
+                        remaining = laneDeadline - elapsed.ElapsedMilliseconds;
+                        taken = remaining > 0 && upgrade(stream, hop, (int)Math.Min(remaining, 2500));
+                        if (taken)
+                            return true;
+                    }
+                    finally
+                    {
+                        if (!taken)
+                            stream.Dispose();
+                    }
                 }
             }
-            return null;
+            return false;
         }
 
         private static Stream TryOpen(DirectRoomDescriptor descriptor, RoomInterface adapter, IPEndPoint endpoint,

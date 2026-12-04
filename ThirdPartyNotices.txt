@@ -14,7 +14,7 @@ Upstream: https://github.com/dotnet/maintenance-packages
 
 VLC media player 3.0.24 (Windows x64 native runtime)
 Authors: VideoLAN and contributors.
-The TwinPlay 0.1.0 full portable ZIP includes the unmodified VLC native
+The TwinPlay 0.2.0 full portable ZIP includes the unmodified VLC native
 runtime files in libvlc/win-x64. See libvlc/win-x64/COPYING.txt for the
 GNU General Public License included with the VideoLAN distribution.
 Individual components and plugins are subject to their upstream terms.

@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace TwinPlay
@@ -42,7 +43,7 @@ namespace TwinPlay
                 using (var guest2 = joins[1].Result)
                 using (var host1 = hosts[0])
                 using (var host2 = hosts[1])
-                using (var independent = RelayTransport.Connect(other.Invitation))
+                using (var independent = RelayTransport.Connect(other.Invitation, CancellationToken.None))
                 using (var independentHost = Take(otherPeers))
                 {
                     var transfers = new[] { Task.Run(() => Exchange(host1, guest1, 1)),
@@ -59,7 +60,7 @@ namespace TwinPlay
                     OneByte(host2, guest2, 42);
                     WaitForStatus(primaryStatus, "已重新连接");
                     Check(primary.Invitation == original, "stable invitation after control disconnect");
-                    using (var joinedAgain = RelayTransport.Connect(original))
+                    using (var joinedAgain = RelayTransport.Connect(original, CancellationToken.None))
                     using (var newHostSide = Take(primaryPeers))
                         OneByte(newHostSide, joinedAgain, 43);
                     Console.WriteLine("PASS isolated slow peer and recovery of the same invitation after control loss");
@@ -70,7 +71,7 @@ namespace TwinPlay
                     CheckDisconnected(independent);
                     WaitForStatus(primaryStatus, "已重新连接");
                     WaitForStatus(otherStatus, "已重新连接");
-                    using (var restoredGuest = RelayTransport.Connect(original))
+                    using (var restoredGuest = RelayTransport.Connect(original, CancellationToken.None))
                     using (var restoredHost = Take(primaryPeers))
                     {
                         OneByte(restoredHost, restoredGuest, 51);
@@ -78,7 +79,7 @@ namespace TwinPlay
                         CheckDisconnected(restoredGuest);
                         ExpectFailure(original, RelayFailure.Ended);
                     }
-                    using (var independentGuest = RelayTransport.Connect(other.Invitation))
+                    using (var independentGuest = RelayTransport.Connect(other.Invitation, CancellationToken.None))
                     using (var otherHost = Take(otherPeers))
                         OneByte(otherHost, independentGuest, 52);
                     other.Dispose();
@@ -110,7 +111,7 @@ namespace TwinPlay
         private static void CheckSlowGuest(string invitation, BlockingCollection<Stream> peers,
             Stream host1, Stream guest1, Stream host2, Stream guest2)
         {
-            using (RelayTransport.Connect(invitation))
+            using (RelayTransport.Connect(invitation, CancellationToken.None))
             using (var slowHost = Take(peers))
             {
                 slowHost.WriteTimeout = 10000;
@@ -141,7 +142,7 @@ namespace TwinPlay
 
         private static Stream JoinWithMarker(string invitation, byte marker)
         {
-            var peer = RelayTransport.Connect(invitation);
+            var peer = RelayTransport.Connect(invitation, CancellationToken.None);
             peer.WriteByte(marker);
             return peer;
         }
@@ -265,7 +266,7 @@ namespace TwinPlay
         {
             try
             {
-                using (RelayTransport.Connect(invitation)) { }
+                using (RelayTransport.Connect(invitation, CancellationToken.None)) { }
             }
             catch (RelayTransportException error)
             {

@@ -108,8 +108,14 @@ function Guest-WanRoom31 {
     Check-28 (@(Log-28 guest 'GUEST_PLAYLIST_APPLIED ').Count -eq 1) 'The guest did not import exactly one playlist.'
     FillCurrent30 guest 1 'Series B - E02.mp4'
     Mute30 guest
-    $line = @(Until { Log-28 guest 'GUEST_MEMBER_CONNECTED path=(Radmin|Relay)' } 'cross-machine room data path')[-1]
-    $path = ([regex]::Match($line, 'path=(Radmin|Relay)').Groups[1].Value)
+    $null = Until { Log-28 guest 'GUEST_MEMBER_CONNECTED path=Relay$' } 'initial room admission through relay'
+    $path = Until {
+        if ((Log-28 guest 'GUEST_UPGRADE_STABLE path=Radmin$') -and (Confirm-Socket31 guest 'Radmin') -eq 1) {
+            'Radmin'
+        } elseif ((Log-28 guest 'GUEST_UPGRADE_ROUND_FAILED round=2$') -and (Confirm-Socket31 guest 'Relay') -eq 1) {
+            'Relay'
+        }
+    } 'room selects Radmin or stays on relay after both attempts' 65
     if ($env:TP31_EXPECTED_PATH) { Check-28 ($path -eq $env:TP31_EXPECTED_PATH) 'The guest selected an unexpected room path.' }
     $sockets = Confirm-Socket31 guest $path
     Check-28 ($sockets -eq 1) 'The guest room socket does not match the selected path.'

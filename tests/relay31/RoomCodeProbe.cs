@@ -96,7 +96,7 @@ namespace TwinPlay
                 throw new InvalidDataException("Room lookup returned the wrong invitation or descriptor.");
             if (operation == "join" || operation == "resume-join")
             {
-                using (var stream = RelayTransport.Connect(info.Invitation))
+                using (var stream = RelayTransport.Connect(info.Invitation, CancellationToken.None))
                 {
                     stream.WriteByte(97);
                     if (stream.ReadByte() != 98)

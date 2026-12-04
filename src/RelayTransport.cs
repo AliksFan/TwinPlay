@@ -16,21 +16,24 @@ namespace TwinPlay
 {
     internal enum RelayFailure
     {
-        InvalidInvitation, Configuration, Network, Identity, Unavailable, Busy, Protocol, Ended, InvalidRoomCode
+        InvalidInvitation, Configuration, Network, Identity, Unavailable, Busy, Protocol, Ended, InvalidRoomCode,
+        RouteConflict
     }
 
     internal sealed class RelayTransportException : IOException
     {
         public readonly RelayFailure Failure;
+        public readonly int Reply;
 
         public bool Retryable
         {
             get { return Failure == RelayFailure.Network || Failure == RelayFailure.Unavailable || Failure == RelayFailure.Busy; }
         }
 
-        public RelayTransportException(RelayFailure failure, string message) : base(message)
+        public RelayTransportException(RelayFailure failure, string message, int reply = -2) : base(message)
         {
             Failure = failure;
+            Reply = reply;
         }
     }
 
@@ -38,11 +41,13 @@ namespace TwinPlay
     {
         public string Invitation { get; private set; }
         public byte[] DirectDescriptor { get; private set; }
+        public bool SupportsWan { get; private set; }
 
-        internal RelayRoomInfo(string invitation, byte[] directDescriptor)
+        internal RelayRoomInfo(string invitation, byte[] directDescriptor, bool supportsWan = false)
         {
             Invitation = invitation;
             DirectDescriptor = directDescriptor;
+            SupportsWan = supportsWan;
         }
     }
 
@@ -55,14 +60,19 @@ namespace TwinPlay
             return value != null && value.Trim().StartsWith(Prefix, StringComparison.Ordinal);
         }
 
-        public static Stream Connect(string invitation)
+        public static Stream Connect(string invitation, CancellationToken stop)
         {
             var credentials = Parse(invitation);
             var endpoint = RelayEndpoint.Load();
             var connection = new RelayConnection(endpoint);
             try
             {
-                connection.Connect(RelayProtocol.Join, credentials);
+                using (stop.Register(connection.Dispose))
+                {
+                    stop.ThrowIfCancellationRequested();
+                    connection.Connect(RelayProtocol.Join, credentials);
+                    stop.ThrowIfCancellationRequested();
+                }
                 return connection;
             }
             catch
@@ -72,7 +82,20 @@ namespace TwinPlay
             }
         }
 
-        public static RelayRoomInfo ResolveRoomCode(string code)
+        internal static void SendRouteReport(string invitation, Guid member, byte outcome, double hostTick,
+            CancellationToken stop, bool legacy = false)
+        {
+            stop.ThrowIfCancellationRequested();
+            using (var connection = new RelayConnection(RelayEndpoint.Load()))
+            using (stop.Register(connection.Dispose))
+            {
+                connection.Connect(legacy ? RelayProtocol.ReportDirectRoute : RelayProtocol.ReportMemberRoute,
+                    Parse(invitation), member.ToByteArray(), BitConverter.GetBytes(hostTick), new[] { outcome });
+                stop.ThrowIfCancellationRequested();
+            }
+        }
+
+        public static RelayRoomInfo ResolveRoomCode(string code, bool useWan = false, CancellationToken stop = default(CancellationToken))
         {
             var digits = new StringBuilder(RelayProtocol.CodeSize);
             foreach (char character in code ?? "")
@@ -86,11 +109,29 @@ namespace TwinPlay
             if (digits.Length != RelayProtocol.CodeSize)
                 throw InvalidRoomCode();
 
-            using (var connection = new RelayConnection(RelayEndpoint.Load()))
+            var endpoint = RelayEndpoint.Load();
+            var encoded = Encoding.ASCII.GetBytes(digits.ToString());
+            if (useWan)
             {
+                try { return Resolve(endpoint, encoded, true, stop); }
+                catch (RelayTransportException error)
+                {
+                    if (error.Failure != RelayFailure.Protocol)
+                        throw;
+                }
+            }
+            return Resolve(endpoint, encoded, false, stop);
+        }
+
+        private static RelayRoomInfo Resolve(RelayEndpoint endpoint, byte[] digits, bool useWan, CancellationToken stop)
+        {
+            using (var connection = new RelayConnection(endpoint))
+            using (stop.Register(connection.Dispose))
+            {
+                stop.ThrowIfCancellationRequested();
                 try
                 {
-                    connection.Connect(RelayProtocol.ResolveCode, Encoding.ASCII.GetBytes(digits.ToString()));
+                    connection.Connect(useWan ? RelayProtocol.ResolveWan : RelayProtocol.ResolveCode, digits);
                 }
                 catch (RelayTransportException error)
                 {
@@ -104,7 +145,24 @@ namespace TwinPlay
                 int size = (length[0] << 8) | length[1];
                 if (size > RelayProtocol.MaxDescriptorSize)
                     throw new RelayTransportException(RelayFailure.Protocol, "云目录返回的线路信息过长。");
-                return new RelayRoomInfo(InvitationFor(roomId, guestToken), connection.ReadDirectoryBytes(size));
+                var descriptor = connection.ReadDirectoryBytes(size);
+                int capability = useWan ? connection.ReadDirectoryBytes(1)[0] : 0;
+                if (capability > 1)
+                    throw new RelayTransportException(RelayFailure.Protocol, "云目录返回的线路能力无效。");
+                return new RelayRoomInfo(InvitationFor(roomId, guestToken), descriptor, capability == 1);
+            }
+        }
+
+        internal static string ExchangeWanOffer(string invitation, string offer, CancellationToken stop)
+        {
+            var credentials = Parse(invitation);
+            var payload = RelayProtocol.EncodeWanDescription(offer);
+            using (var connection = new RelayConnection(RelayEndpoint.Load()))
+            using (stop.Register(connection.Dispose))
+            {
+                stop.ThrowIfCancellationRequested();
+                connection.Connect(RelayProtocol.WanOffer, credentials, RelayProtocol.SizePrefix(payload), payload);
+                return RelayProtocol.ReadWanDescription(connection);
             }
         }
 
@@ -146,6 +204,11 @@ namespace TwinPlay
         }
     }
 
+    internal interface IWanOfferHandler : IDisposable
+    {
+        void Accept(string offer, Action<string, CancellationToken> answer, CancellationToken stop);
+    }
+
     internal sealed class RelayHostTransport : IDisposable
     {
         private readonly object gate = new object();
@@ -154,6 +217,8 @@ namespace TwinPlay
         private readonly Action<Stream> accept;
         private readonly Action<string> status;
         private readonly Func<byte[]> describeDirect;
+        private readonly CancellationTokenSource wanStop = new CancellationTokenSource();
+        private readonly IWanOfferHandler wan;
         private readonly byte[] hostToken = RelayProtocol.RandomToken();
         private readonly byte[] guestToken = RelayProtocol.RandomToken();
         private RelayConnection control;
@@ -163,33 +228,35 @@ namespace TwinPlay
         public string RoomCode { get; private set; }
 
         private RelayHostTransport(RelayEndpoint endpoint, Action<Stream> accept, Action<string> status,
-            Func<byte[]> describeDirect)
+            Func<byte[]> describeDirect, IWanOfferHandler wan)
         {
             this.endpoint = endpoint;
             this.accept = accept;
             this.status = status;
             this.describeDirect = describeDirect;
+            this.wan = wan;
             Invitation = RelayTransport.InvitationFor(RelayProtocol.Digest(hostToken), guestToken);
         }
 
         public static RelayHostTransport Open(Action<Stream> accept, Action<string> status)
         {
-            return OpenCore(accept, status, null);
+            return OpenCore(accept, status, null, null);
         }
 
         public static RelayHostTransport OpenWithRoomCode(Action<Stream> accept, Action<string> status,
-            Func<byte[]> describeDirect)
+            Func<byte[]> describeDirect, IWanOfferHandler wan = null)
         {
             if (describeDirect == null)
                 throw new ArgumentNullException("describeDirect");
-            return OpenCore(accept, status, describeDirect);
+            return OpenCore(accept, status, describeDirect, wan);
         }
 
-        private static RelayHostTransport OpenCore(Action<Stream> accept, Action<string> status, Func<byte[]> describeDirect)
+        private static RelayHostTransport OpenCore(Action<Stream> accept, Action<string> status, Func<byte[]> describeDirect,
+            IWanOfferHandler wan)
         {
             if (accept == null)
                 throw new ArgumentNullException("accept");
-            var host = new RelayHostTransport(RelayEndpoint.Load(), accept, status, describeDirect);
+            var host = new RelayHostTransport(RelayEndpoint.Load(), accept, status, describeDirect, wan);
             try
             {
                 var initial = host.Register();
@@ -223,6 +290,9 @@ namespace TwinPlay
             }
             if (registered != null)
                 registered.TryEndRoom();
+            wanStop.Cancel();
+            if (wan != null)
+                wan.Dispose();
             foreach (var connection in owned)
                 connection.Dispose();
             if (code != null)
@@ -260,8 +330,20 @@ namespace TwinPlay
                 string code = null;
                 if (describeDirect == null)
                     connection.Connect(RelayProtocol.Register, hostToken, guestToken);
+                else if (wan == null)
+                    code = RegisterCode(connection, RelayProtocol.RegisterCode);
                 else
-                    code = RegisterCode(connection);
+                {
+                    try { code = RegisterCode(connection, RelayProtocol.RegisterWan); }
+                    catch (RelayTransportException error)
+                    {
+                        if (error.Failure != RelayFailure.Protocol)
+                            throw;
+                        connection.Dispose();
+                        connection = Track();
+                        code = RegisterCode(connection, RelayProtocol.RegisterCode);
+                    }
+                }
                 connection.ReadTimeout = 12000;
                 lock (gate)
                 {
@@ -280,7 +362,7 @@ namespace TwinPlay
             }
         }
 
-        private string RegisterCode(RelayConnection connection)
+        private string RegisterCode(RelayConnection connection, byte operation)
         {
             var descriptor = describeDirect() ?? new byte[0];
             if (descriptor.Length > RelayProtocol.MaxDescriptorSize)
@@ -289,11 +371,11 @@ namespace TwinPlay
             var expected = RoomCode == null ? new byte[RelayProtocol.CodeSize] : Encoding.ASCII.GetBytes(RoomCode);
             try
             {
-                connection.Connect(RelayProtocol.RegisterCode, hostToken, guestToken, expected, length, descriptor);
+                connection.Connect(operation, hostToken, guestToken, expected, length, descriptor);
             }
             catch (RelayTransportException error)
             {
-                if (RoomCode == null || error.Failure != RelayFailure.Protocol)
+                if (operation != RelayProtocol.RegisterCode || RoomCode == null || error.Failure != RelayFailure.Protocol)
                     throw;
                 // A known room keeps its ID if the service temporarily rolls back to an older protocol.
                 throw new RelayTransportException(RelayFailure.Unavailable, "云目录暂时无法恢复原房间号。");
@@ -369,8 +451,24 @@ namespace TwinPlay
                     current.SendPong();
                 else if (command == RelayProtocol.Offer)
                     StartWorker(() => Accept(token));
+                else if (command == RelayProtocol.WanOffer && wan != null)
+                {
+                    var offer = RelayProtocol.ReadWanDescription(current);
+                    wan.Accept(offer, (answer, stop) => SendWanAnswer(token, answer, stop), wanStop.Token);
+                }
                 else
                     throw new InvalidDataException("Unknown relay control command.");
+            }
+        }
+
+        private void SendWanAnswer(byte[] token, string answer, CancellationToken stop)
+        {
+            var payload = RelayProtocol.EncodeWanDescription(answer);
+            using (var connection = Track())
+            using (stop.Register(connection.Dispose))
+            {
+                stop.ThrowIfCancellationRequested();
+                connection.Connect(RelayProtocol.WanAnswer, hostToken, token, RelayProtocol.SizePrefix(payload), payload);
             }
         }
 
@@ -452,9 +550,36 @@ namespace TwinPlay
     internal static class RelayProtocol
     {
         public const byte Register = 1, Join = 2, Pair = 3, RegisterCode = 4, ResolveCode = 5, RevokeCode = 6;
+        public const byte ReportDirectRoute = 8, ReportMemberRoute = 9;
+        public const byte RegisterWan = 0x20, ResolveWan = 0x21, WanOffer = 0x22, WanAnswer = 0x23;
         public const byte Pulse = 1, Offer = 2, Pong = 3, End = 4;
         public const int TokenSize = 32, OfferSize = 16;
         public const int CodeSize = 8, MaxDescriptorSize = 4096;
+        private const int MaxWanDescriptionSize = 8192;
+        private static readonly Encoding WanUtf8 = new UTF8Encoding(false, true);
+
+        public static byte[] EncodeWanDescription(string description)
+        {
+            var bytes = WanUtf8.GetBytes(description);
+            if (bytes.Length > MaxWanDescriptionSize)
+                throw new InvalidDataException("WAN description exceeds its size limit.");
+            return bytes;
+        }
+
+        public static byte[] SizePrefix(byte[] payload)
+        {
+            return new[] { (byte)(payload.Length >> 8), (byte)payload.Length };
+        }
+
+        public static string ReadWanDescription(RelayConnection connection)
+        {
+            var length = connection.ReadDirectoryBytes(2);
+            int size = (length[0] << 8) | length[1];
+            if (size == 0 || size > MaxWanDescriptionSize)
+                throw new InvalidDataException("Invalid WAN description length.");
+            try { return WanUtf8.GetString(connection.ReadDirectoryBytes(size)); }
+            catch (DecoderFallbackException error) { throw new InvalidDataException("Invalid WAN description encoding.", error); }
+        }
 
         public static byte[] RandomToken()
         {
@@ -491,7 +616,8 @@ namespace TwinPlay
                 case 1: throw new RelayTransportException(RelayFailure.Unavailable, "云房间暂时不可用，请检查邀请或稍后重试。");
                 case 2: throw new RelayTransportException(RelayFailure.Busy, "云中转或房间连接已满，请稍后重试。");
                 case 4: throw new RelayTransportException(RelayFailure.Ended, "房主已关闭这个云房间。");
-                default: throw new RelayTransportException(RelayFailure.Protocol, "云中转拒绝了请求，请核对客户端和服务版本。");
+                case 5: throw new RelayTransportException(RelayFailure.RouteConflict, "云中转已有相同刻度的其他线路记录。");
+                default: throw new RelayTransportException(RelayFailure.Protocol, "云中转拒绝了请求，请核对客户端和服务版本。", reply);
             }
         }
 

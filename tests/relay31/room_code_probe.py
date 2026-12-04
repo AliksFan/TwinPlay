@@ -3,8 +3,11 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -100,6 +103,7 @@ class TLS:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await relay.close_routes()
             await listener.wait_closed()
             reservations.close()
 
@@ -141,6 +145,78 @@ async def raw_host(tls, host, guest, code=server.NEW_CODE, descriptor=b""):
     except BaseException:
         await server.close(writer)
         raise
+
+
+async def wan_checks(tls):
+    host, guest, other_host = (os.urandom(32) for _ in range(3))
+    identity = room_id(host)
+
+    def field(description):
+        return len(description).to_bytes(2, "big") + description
+
+    async def next_offer(reader, expected):
+        while True:
+            notice = await read(reader, 1 + server.OFFER_SIZE)
+            if notice[:1] == server.PULSE:
+                await server.send(control_writer, server.PONG)
+                continue
+            assert notice[:1] == server.WAN_OFFER
+            assert await read(reader, 2 + len(expected)) == field(expected)
+            return notice[1:]
+
+    async with tls.fixture() as relay:
+        control, control_writer = await tls.connect(server.REGISTER_WAN, register_fields(host, guest))
+        try:
+            assert await read(control, 1) == server.OK
+            code = await read(control, server.CODE_SIZE)
+            lookup = identity + guest + field(b"")
+            assert await tls.check(server.RESOLVE_CODE, code, server.OK, len(lookup)) == lookup
+            assert await tls.check(server.RESOLVE_WAN, code, server.OK, len(lookup) + 1) == lookup + b"\x01"
+            offer = b"sample ICE offer"
+            answer = b"sample ICE answer"
+            await tls.check(server.WAN_OFFER, identity + bytes(32) + field(offer), server.UNAVAILABLE)
+            await tls.check(server.WAN_OFFER, identity + guest + field(b"\xff"), server.INVALID)
+            signal, signal_writer = await tls.connect(server.WAN_OFFER, identity + guest + field(offer))
+            try:
+                token = await next_offer(control, offer)
+                await tls.check(server.WAN_ANSWER, other_host + token + field(answer), server.UNAVAILABLE)
+                await tls.check(server.WAN_ANSWER, host + token + field(answer), server.OK)
+                assert await read(signal, 1 + 2 + len(answer)) == server.OK + field(answer)
+                await tls.check(server.WAN_ANSWER, host + token + field(answer), server.UNAVAILABLE)
+            finally:
+                await server.close(signal_writer)
+            room = relay.rooms[identity]
+            assert not room.guests and not room.offers and not room.wan_offers
+            print("PASS old and new lookup headers, both room credentials, one-use signaling, and no relay pair")
+
+            _, signal_writer = await tls.connect(server.WAN_OFFER, identity + guest + field(offer))
+            token = await next_offer(control, offer)
+            await server.close(signal_writer)
+
+            async def no_pending():
+                return not room.wan_offers and relay.wan_pending == 0
+
+            await until(no_pending)
+            await tls.check(server.WAN_ANSWER, host + token + field(answer), server.UNAVAILABLE)
+            with patch.object(server, "WAN_ANSWER_TIMEOUT", 0.25):
+                signal, signal_writer = await tls.connect(server.WAN_OFFER, identity + guest + field(offer))
+                try:
+                    token = await next_offer(control, offer)
+                    assert await read(signal, 1) == server.UNAVAILABLE
+                    await tls.check(server.WAN_ANSWER, host + token + field(answer), server.UNAVAILABLE)
+                finally:
+                    await server.close(signal_writer)
+            signal, signal_writer = await tls.connect(server.WAN_OFFER, identity + guest + field(offer))
+            try:
+                await next_offer(control, offer)
+                await server.send(control_writer, server.END)
+                assert await read(signal, 1) == server.UNAVAILABLE
+                assert await tls.status(code) == server.UNAVAILABLE
+            finally:
+                await server.close(signal_writer)
+            print("PASS signaling releases on guest cancellation, timeout, and room closure")
+        finally:
+            await server.close(control_writer)
 
 
 async def protocol_checks(tls):
@@ -246,6 +322,268 @@ async def budget_checks(tls):
     print("PASS per-source and aggregate lookup limits and allocation limit permit existing owners to resume")
 
 
+def frame(message, payload=b""):
+    return (1 + len(payload)).to_bytes(4, "little") + bytes([message]) + payload
+
+
+@asynccontextmanager
+async def paired_streams(tls, control, control_writer, host, credentials):
+    guest_reader, guest_writer = await tls.connect(server.JOIN, credentials)
+    try:
+        offer = await read(control, 1 + server.OFFER_SIZE)
+        while offer[:1] == server.PULSE:
+            await server.send(control_writer, server.PONG)
+            offer = await read(control, 1 + server.OFFER_SIZE)
+        assert offer[:1] == server.OFFER
+        host_reader, host_writer = await tls.connect(server.PAIR, host + offer[1:])
+        try:
+            assert await read(guest_reader, 1) == await read(host_reader, 1) == server.OK
+            yield guest_reader, guest_writer, host_reader, host_writer
+        finally:
+            await server.close(host_writer)
+    finally:
+        await server.close(guest_writer)
+
+
+async def paired_route(tls, control, control_writer, host, credentials, hello, reply, pong):
+    async with paired_streams(tls, control, control_writer, host, credentials) as streams:
+        guest_reader, guest_writer, host_reader, host_writer = streams
+        # Split headers and bodies, while the initial host response also coalesces frames.
+        for writer, reader, data in ((guest_writer, host_reader, hello),
+                                     (host_writer, guest_reader, reply),
+                                     (guest_writer, host_reader, pong)):
+            for part in (data[:2], data[2:7], data[7:]):
+                if part:
+                    await server.send(writer, part)
+                    assert await read(reader, len(part)) == part
+
+
+async def route_capacity_checks(tls):
+    host, guest = os.urandom(32), os.urandom(32)
+    credentials = room_id(host) + guest
+    async with tls.fixture() as relay:
+        relay.max_connections = 3
+        control, writer, _ = await raw_host(tls, host, guest)
+        slow_reports = []
+        try:
+            for _ in range(server.MAX_ROUTE_CONNECTIONS):
+                _, slow_report = await tls.connect(server.REPORT_DIRECT_ROUTE, credentials)
+                slow_reports.append(slow_report)
+
+            async def report_pool_full():
+                return len(relay.route_connections) == server.MAX_ROUTE_CONNECTIONS
+
+            await until(report_pool_full)
+            await tls.check(server.REPORT_DIRECT_ROUTE, credentials, server.BUSY)
+            # Control + guest JOIN + host PAIR must fit even while the report body is incomplete.
+            async with paired_streams(tls, control, writer, host, credentials) as streams:
+                guest_reader, guest_writer, host_reader, host_writer = streams
+                assert len(relay.room_connections) == 3 and len(relay.route_connections) == len(slow_reports)
+                assert len(relay.connections) == 3 + len(slow_reports)
+                await tls.check(server.JOIN, credentials, server.BUSY)
+                await server.send(guest_writer, b"guest")
+                assert await read(host_reader, 5) == b"guest"
+                await server.send(host_writer, b"host")
+                assert await read(guest_reader, 4) == b"host"
+        finally:
+            await asyncio.gather(*(server.close(report) for report in slow_reports))
+            await server.close(writer)
+        async def slots_released():
+            return not (relay.connections or relay.room_connections or relay.route_connections or relay.pending_headers)
+
+        await until(slots_released)
+    print(f"PASS {server.MAX_ROUTE_CONNECTIONS} held reports leave the last normal slot for JOIN/PAIR; both pools are bounded")
+
+
+async def route_checks(tls):
+    host, guest = os.urandom(32), os.urandom(32)
+    member, relay_member = (os.urandom(16) for _ in range(2))
+    credentials = room_id(host) + guest
+    direct = server.REPORT_DIRECT_ROUTE
+    tick = server.HOST_TICK.pack
+    lines = []
+    rejected_writes = []
+
+    def output(line, *, flush):
+        assert flush
+        if not rejected_writes:
+            rejected_writes.append(True)
+            raise OSError("test log destination outage")
+        lines.append(line)
+
+    async with tls.fixture() as relay, captured_route_output(output):
+        control, writer, code = await raw_host(tls, host, guest)
+        try:
+            await tls.check(direct, credentials + member + tick(1) + b"\x02", server.OK)
+            # A broken journal mirror no longer loses the acknowledged record.
+            assert [(row["host_tick"], row["route"]) for row in server.query_member_routes(tls.db_path)] == [(1, "loopback")]
+            await tls.check(direct, room_id(host) + os.urandom(32) + member + tick(2) + b"\x02", server.UNAVAILABLE)
+            await tls.check(direct, credentials + member + tick(2) + b"\x05", server.INVALID)
+            await tls.check(direct, credentials + bytes(16) + tick(2) + b"\x02", server.INVALID)
+            for bad_tick in (float("nan"), float("inf"), -1):
+                await tls.check(direct, credentials + member + tick(bad_tick) + b"\x02", server.INVALID)
+            # Concurrent replays, including a changed route for the same admission, cannot add rows.
+            await tls.check(direct, credentials + member + tick(2) + b"\x02", server.OK)
+            await asyncio.gather(tls.check(direct, credentials + member + tick(2) + b"\x02", server.OK),
+                                 tls.check(direct, credentials + member + tick(2) + b"\x03", server.INVALID),
+                                 tls.check(direct, credentials + member + tick(2) + b"\x04", server.INVALID))
+            await tls.check(direct, credentials + member + tick(3) + b"\x03", server.OK)
+            await tls.check(direct, credentials + member + tick(4) + b"\x04", server.OK)
+            room = relay.rooms[room_id(host)]
+            assert not room.guests and not room.offers
+
+            ping = tick(10.001)
+            hello = frame(29, b"\x0a\x00\x00\x00" + relay_member + b"\x04test" + os.urandom(16) + b"\0")
+            joined = frame(22, b"\x00\x00") + frame(30, b"test roster") + frame(10, b"test state")
+            args = (tls, control, writer, host, credentials, hello)
+            await paired_route(*args, b"", b"")
+            await paired_route(*args, frame(5), frame(7, ping))
+            await paired_route(*args, joined + frame(6, ping), frame(7, bytes(8)))
+            # Hold the earlier direct report open until this same member's later relay admission.
+            late_reader, late_writer = await tls.connect(direct, credentials + relay_member + tick(9.99))
+            try:
+                heartbeat = tick(15.001)
+                await paired_route(*args, joined + frame(6, ping) + frame(6, heartbeat), frame(7, heartbeat) * 2)
+
+                async def relay_saved():
+                    return any(row["host_tick"] == 10.001 for row in server.query_member_routes(tls.db_path))
+
+                await until(relay_saved)
+                await server.send(late_writer, b"\x02")
+                assert await read(late_reader, 1) == server.OK
+            finally:
+                await server.close(late_writer)
+            legacy_hello = frame(25, hello[5:-1] + b"\x01")
+            legacy_resume = frame(26) + frame(27, b"legacy roster") + frame(10, b"test state")
+            await paired_route(tls, control, writer, host, credentials, legacy_hello,
+                               legacy_resume + frame(6, tick(21)), frame(7, tick(21)))
+            await tls.check(server.REVOKE_CODE, host + guest + code, server.OK)
+            await tls.check(direct, credentials + member + tick(2) + b"\x02", server.UNAVAILABLE)
+        finally:
+            await server.close(writer)
+
+        async def written():
+            return len(lines) >= 6
+
+        await until(written)
+    pattern = r"MEMBER_ROUTE time=[0-9T:Z.\-]+ room=([0-9a-f]{32}) member=([0-9a-f]{32}) host_tick=(\S+) route=(\w+)"
+    parsed = [re.fullmatch(pattern, line).groups() for line in lines]
+    assert [route for _, _, _, route in parsed] == ["loopback", "lan", "radmin", "relay", "loopback", "relay"]
+    assert len({room for room, _, _, _ in parsed}) == 1
+    assert parsed[0][1] == parsed[1][1] == parsed[2][1] != parsed[3][1] == parsed[4][1] == parsed[5][1]
+    ordered = sorted((float(host_tick), route) for _, _, host_tick, route in parsed[3:])
+    assert ordered == [(9.99, "loopback"), (10.001, "relay"), (21.0, "relay")]
+    assert all(code.decode() not in line and member.hex() not in line
+               and relay_member.hex() not in line and room_id(host).hex() not in line for line in lines)
+    print("PASS TLS route reports reject wrong credentials, invalid fields and closed rooms, and deduplicate concurrent replays")
+    print("PASS paired transport forwards untouched bytes and records only acknowledged admissions, including the legacy room handshake")
+    print("PASS the delayed direct report lands after relay but host ticks recover 9.99 loopback -> 10.001 relay -> 21.0 relay")
+    print("PASS after a journal write failure the TLS-acknowledged row survives in SQLite; later mirror lines keep the anonymous format")
+
+
+async def durable_route_checks(tls):
+    host, guest = os.urandom(32), os.urandom(32)
+    room = room_id(host)
+    credentials = room + guest
+    active, retained = (os.urandom(16) for _ in range(2))
+    tick = server.HOST_TICK.pack
+    report = server.REPORT_MEMBER_ROUTE
+    exhausted = server.ECS_PROBES_EXHAUSTED
+    first = credentials + active
+    second = credentials + retained
+    alias = server.MemberRoute.observed(room, active, None, 0).room
+
+    def routes():
+        return list(server.query_member_routes(tls.db_path, room=alias))
+
+    def summary(member):
+        member_alias = server.MemberRoute.observed(room, member, None, 0).member
+        return [(row["host_tick"], row["route"], row["attempts"], row["latest"])
+                for row in routes() if row["member"] == member_alias]
+
+    async def observed(control, writer, member, stamp):
+        hello = frame(29, b"\x0a\x00\x00\x00" + member + b"\x04test" + os.urandom(16) + b"\0")
+        joined = frame(22, b"\x00\x00") + frame(30, b"roster") + frame(10, b"test state")
+        await paired_route(tls, control, writer, host, credentials, hello,
+                           joined + frame(6, tick(stamp)), frame(7, tick(stamp)))
+
+    async with tls.fixture() as relay:
+        control, writer, code = await raw_host(tls, host, guest)
+        # A read transaction holds a shared rollback-journal lock. The route writer can insert,
+        # but SQLite cannot upgrade the writer's reserved lock at COMMIT.
+        blocker = sqlite3.connect(tls.db_path)
+        try:
+            blocker.execute("BEGIN")
+            blocker.execute("SELECT * FROM member_routes").fetchall()
+            await tls.check(report, first + tick(8) + exhausted, server.UNAVAILABLE)
+            await tls.check(report, first + tick(9) + b"\x04", server.BUSY)
+            assert not blocker.execute("SELECT * FROM member_routes WHERE room = ?", (alias,)).fetchall()
+            with patch.object(relay.route_log, "enqueue", wraps=relay.route_log.enqueue) as journal:
+                # A storage failure in observation must not interrupt the actual relay bridge.
+                await observed(control, writer, active, 8)
+
+                async def observed_commit_failed():
+                    return any("retrying relay admissions" in call.args[0] for call in journal.call_args_list)
+
+                await until(observed_commit_failed)
+            assert not blocker.execute("SELECT * FROM member_routes WHERE room = ?", (alias,)).fetchall()
+            blocker.rollback()
+
+            async def observed_retry_saved():
+                return summary(active) == [(8, "relay", 0, True)]
+
+            await until(observed_retry_saved)
+            await tls.check(report, first + tick(9) + b"\x04", server.OK)
+            assert summary(active) == [(8, "relay", 0, False), (9, "radmin", 0, True)]
+            await tls.check(report, first + tick(9) + b"\x04", server.OK)
+            await tls.check(report, first + tick(9) + b"\x03", server.ROUTE_CONFLICT)
+            await tls.check(report, first + tick(9) + exhausted, server.ROUTE_CONFLICT)
+            await tls.check(report, first + tick(8) + exhausted, server.OK)
+            assert summary(active) == [(8, "relay", 2, False), (9, "radmin", 0, True)]
+            await observed(control, writer, retained, 10)
+
+            async def retained_saved():
+                return summary(retained) == [(10, "relay", 0, True)]
+
+            await until(retained_saved)
+            await tls.check(report, second + tick(10) + exhausted, server.OK)
+            assert summary(retained) == [(10, "relay", 2, True)]
+            expected = routes()
+        finally:
+            blocker.close()
+            await server.close(writer)
+
+    async with tls.fixture():
+        assert routes() == expected
+        _, writer, resumed_code = await raw_host(tls, host, guest, code)
+        try:
+            assert resumed_code == code
+            await tls.check(report, first + tick(9) + b"\x04", server.OK)
+            await tls.check(report, first + tick(8) + exhausted, server.OK)
+            await tls.check(report, second + tick(10) + exhausted, server.OK)
+            await tls.check(report, first + tick(9) + b"\x03", server.ROUTE_CONFLICT)
+            assert routes() == expected
+            active_alias = server.MemberRoute.observed(room, active, None, 0).member
+            output = subprocess.check_output(
+                [sys.executable, "-B", str(RELAY / "server.py"), "routes",
+                 "--room-code-db", str(tls.db_path), "--room", alias, "--member", active_alias],
+                text=True,
+            )
+            assert [json.loads(line) for line in output.splitlines()] == [
+                row for row in expected if row["member"] == active_alias
+            ]
+        finally:
+            await server.close(writer)
+    print("PASS SQLite COMMIT failure has no OK or row; relay traffic forwards and queued relay admission persists after recovery")
+    print("PASS SQLite reopen and replays preserve rows and timestamps; CLI query leaves newest Radmin current and another member on ECS")
+
+
+@asynccontextmanager
+async def captured_route_output(output):
+    with patch.object(server, "print", output, create=True):
+        yield
+
+
 async def guest_probe(harness, tls, *args):
     process = await asyncio.create_subprocess_exec(harness, "guest", *args, env=tls.environment())
     try:
@@ -327,6 +665,10 @@ async def run(tls, harness):
     asyncio.get_running_loop().set_exception_handler(lambda _, context: errors.append(context["message"]))
     await protocol_checks(tls)
     await budget_checks(tls)
+    await route_capacity_checks(tls)
+    await route_checks(tls)
+    await durable_route_checks(tls)
+    await wan_checks(tls)
     await process_checks(tls, harness)
     assert not errors, errors
 

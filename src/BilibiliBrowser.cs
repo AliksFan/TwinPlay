@@ -244,6 +244,7 @@ namespace TwinPlay
             var message = args.WebMessageAsJson;
             switch (message)
             {
+                case "\"openChat\"":
                 case "\"playbackToggle\"":
                 case "\"seekBack\"":
                 case "\"seekForward\"":

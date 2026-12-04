@@ -1,4 +1,4 @@
-# TwinPlay 0.1.0 房间号复验
+# TwinPlay 0.2.0 房间号复验
 
 ## 命令行探针
 
@@ -6,7 +6,7 @@
 
 ~~~powershell
 & ./Build.ps1
-$app = './dist/TwinPlay-0.1.0'
+$app = './dist/TwinPlay-0.2.0'
 & ./tests/relay31/Run-RoomCodeProbe.ps1 -OutputDirectory './dist/check-directory'
 & ./tests/room31-client/Run-DirectRouteProbe.ps1 -PackageDirectory $app -OutputDirectory './dist/check-route'
 & ./tests/relay30/Run-TransportProbe.ps1 -PackageDirectory $app -OutputDirectory './dist/check-relay'
@@ -20,11 +20,11 @@ $app = './dist/TwinPlay-0.1.0'
 
 ~~~powershell
 & ./tests/preview28/New-Preview28Fixtures.ps1 -OutputDirectory './dist/test-fixtures'
-$app = './dist/TwinPlay-0.1.0'
+$app = './dist/TwinPlay-0.2.0'
 $exe = Get-Item -LiteralPath (Join-Path $app 'TwinPlay.exe')
 $manifest = Join-Path $exe.DirectoryName 'local-test-manifest.json'
 @{
-    version = '0.1.0'
+    version = '0.2.0'
     protocol = 10
     executable = @{ path = $exe.FullName; sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash }
 } | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding UTF8
@@ -34,7 +34,7 @@ $openssl = (Get-Command openssl.exe -CommandType Application).Source
     -OutputDirectory './dist/check-ui' -FixtureDirectory './dist/test-fixtures' -Python $python -OpenSsl $openssl
 ~~~
 
-`RoomCodeLocal` 启动独立房主与客机，覆盖首次导入、短线重连、权限和查号服务中断。可改用 `-Case RoomCodeBilibili` 并另选输出目录，复验匿名 B 站播放，需安装 WebView2 Evergreen Runtime 并能访问测试投稿。
+`RoomCodeLocal` 启动独立房主与客机，覆盖首次导入、短线重连、权限和查号服务中断。可改用 `-Case RoomCodeEcsFirst` 核对先经云中转入房、直连切换和继续中转。也可用 `-Case RoomCodeBilibili` 并另选输出目录，复验匿名 B 站播放，需安装 WebView2 Evergreen Runtime 并能访问测试投稿。
 
 ## 两台实体电脑的 Radmin 或云中转复验
 
@@ -50,7 +50,7 @@ $test = @{
     PackageManifest = $manifest
     FixtureDirectory = './dist/test-fixtures'
     ScenarioScript = './tests/room-code/Test-WanRoom.ps1'
-    ExpectedVersion = '0.1.0'
+    ExpectedVersion = '0.2.0'
     Network = 'RoomCode'
     TimeoutSeconds = 420
 }

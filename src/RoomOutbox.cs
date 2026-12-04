@@ -9,6 +9,9 @@ namespace TwinPlay
         private readonly object gate = new object();
         private readonly Queue<byte[]> controls = new Queue<byte[]>();
         private readonly Queue<byte[][]> images = new Queue<byte[][]>();
+        private readonly Queue<byte[]> chatRequests = new Queue<byte[]>();
+        private RoomChatHistory chatHistory;
+        private int chatCursor;
         private byte[][] frame;
         private int nextChunk;
         private double chunkAfter;
@@ -43,6 +46,34 @@ namespace TwinPlay
             }
         }
 
+        public bool QueueChatRequest(byte[] packet)
+        {
+            lock (gate)
+            {
+                if (completed || chatRequests.Count >= 2)
+                    return false;
+                chatRequests.Enqueue(packet);
+                Monitor.Pulse(gate);
+                return true;
+            }
+        }
+
+        public void StartChat(RoomChatHistory history, int cursor)
+        {
+            lock (gate)
+            {
+                chatHistory = history;
+                chatCursor = cursor;
+                Monitor.Pulse(gate);
+            }
+        }
+
+        public void WakeChat()
+        {
+            lock (gate)
+                Monitor.Pulse(gate);
+        }
+
         public void ClearImages()
         {
             lock (gate)
@@ -63,6 +94,14 @@ namespace TwinPlay
                         return controls.Dequeue();
                     if (completed)
                         return null;
+                    if (chatRequests.Count > 0)
+                        return chatRequests.Dequeue();
+                    var chat = chatHistory == null ? null : chatHistory.At(chatCursor);
+                    if (chat != null)
+                    {
+                        chatCursor++;
+                        return chat;
+                    }
                     if (frame == null)
                     {
                         if (images.Count == 0)
@@ -95,6 +134,8 @@ namespace TwinPlay
                 completed = true;
                 frame = null;
                 images.Clear();
+                chatRequests.Clear();
+                chatHistory = null;
                 Monitor.Pulse(gate);
             }
         }
