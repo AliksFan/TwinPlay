@@ -51,13 +51,6 @@ namespace TwinPlay
             parts.DisplayMemberPath = "Label";
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(210) };
             timer.Tick += Sample;
-            BilibiliAccount.Attach(window, Get<Button>("PickerBilibiliLogin"), manage =>
-            {
-                var current = requested;
-                BilibiliLoginWindow.Show(window, manage);
-                if (current != null && current == requested)
-                    Open(current, true);
-            });
             Get<Button>("LoadBilibili").Click += delegate
             {
                 EpisodeSource source;
@@ -216,7 +209,7 @@ namespace TwinPlay
             else if (access != null)
                 feedback.Text = access;
             else
-                feedback.Text = PlaybackState.Now - opening > 20 ? "视频还未就绪。可登录 B 站或重新打开链接。" :
+                feedback.Text = PlaybackState.Now - opening > 20 ? "视频还未就绪。可在主窗口的账号管理检查登录状态，再重新打开链接。" :
                     "正在打开 " + (CurrentEntry ?? source).PartLabel + "…";
             bool verifiedRestricted = source.IsBangumi && access != null && CurrentEntry != null &&
                 sample.EpisodeId == CurrentEntry.EpisodeId;

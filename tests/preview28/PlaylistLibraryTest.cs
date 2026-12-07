@@ -104,6 +104,18 @@ namespace TwinPlay
             try { library.OpenFile(invalid); }
             catch (InvalidDataException) { refused = true; }
             Check(refused && saved.HasSameSources(Capture(library.LoadCurrent())), "invalid portable file leaves current table intact");
+
+            var cinema = new EpisodeLibrary(true);
+            var cinemaSaved = Capture(new EpisodeSource((string)null), null, Bangumi(5), null, null);
+            cinema.SaveFile(external, cinemaSaved);
+            cinema.Save(null, cinemaSaved);
+            var cinemaOpened = cinema.OpenFile(external);
+            Check(cinemaOpened.Length == 5 && cinemaOpened[0].IsLocalPlaceholder && cinemaOpened[0].FilePath == null &&
+                cinemaOpened[1] == null && cinemaOpened[4] == null && cinemaOpened[2].SeasonId == 77,
+                "shared export and reopen preserve unbound local entries, season ID and trailing slots");
+            Check(cinema.LoadHistory().Count == 1 && cinema.LoadHistory()[0].HasSameSources(cinemaSaved) &&
+                saved.HasSameSources(Capture(library.LoadCurrent())) && library.LoadHistory().Count == 10,
+                "cinema history round trips without changing the personal library");
         }
 
         private static void Ordering()

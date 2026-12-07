@@ -258,9 +258,9 @@ class MemberRouteLog:
 
 
 class FramePrefixes:
-    """Observe split/coalesced protocol-10 frames without retaining their payloads."""
+    """Observe split/coalesced room frames without retaining their payloads."""
 
-    MAX_FRAME_SIZE = 16 * 4096 + 36  # Wire.MaxPlaylistPayload
+    MAX_FRAME_SIZE = 27 * 4096 + 512  # Wire.MaxPlaybackPayload
 
     def __init__(self, prefix_sizes):
         self.prefix_sizes = prefix_sizes
@@ -298,13 +298,14 @@ class FramePrefixes:
 
 
 class RelayAdmission:
-    """Recognize an admitted protocol-10 guest on this actual bidirectional bridge."""
+    """Recognize an admitted guest on this actual bidirectional bridge."""
 
     # src/Wire.cs. A legacy relay guest uses RelayHello/RelayRoster.
     RELAY_HELLO, ROOM_HELLO = 25, 29
     RELAY_ROSTER, ROOM_ROSTER = 27, 30
     JOINED_PLAYLIST, RESUMED, PLAYBACK = 22, 26, 10
     PING, PONG = 6, 7
+    ROOM_VERSIONS = (10, 11, 12, 13)
 
     def __init__(self, record):
         self.record = record
@@ -324,7 +325,8 @@ class RelayAdmission:
 
     def guest_frame(self, message, length, prefix):
         if self.member is None:
-            if message not in (self.RELAY_HELLO, self.ROOM_HELLO) or prefix[:4] != b"\x0a\x00\x00\x00":
+            if (message not in (self.RELAY_HELLO, self.ROOM_HELLO)
+                    or int.from_bytes(prefix[:4], "little") not in self.ROOM_VERSIONS):
                 return False
             member = prefix[4:]
             if len(member) != MEMBER_ID_SIZE or not any(member):

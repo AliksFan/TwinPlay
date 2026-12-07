@@ -98,6 +98,8 @@ namespace TwinPlay
                 return number > 0;
             }
 
+            if (source.IsLocalPlaceholder)
+                return false;
             var name = Path.GetFileNameWithoutExtension(source.FilePath);
             if (string.IsNullOrWhiteSpace(name))
                 return false;

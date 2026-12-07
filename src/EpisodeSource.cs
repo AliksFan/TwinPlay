@@ -39,13 +39,14 @@ namespace TwinPlay
             }
         }
 
+        public bool IsLocalPlaceholder { get { return !IsWeb && FilePath == null; } }
         public bool IsAvailable { get { return IsWeb || File.Exists(FilePath); } }
         public string Label
         {
             get
             {
                 if (!IsWeb)
-                    return Path.GetFileName(FilePath);
+                    return IsLocalPlaceholder ? "本地视频（待补片）" : Path.GetFileName(FilePath);
                 return (IsBangumi ? "B 站番剧 · " : "B 站 · ") + PartLabel + " · " + (Title ?? WebIdentity);
             }
         }
@@ -77,6 +78,14 @@ namespace TwinPlay
         {
             EpisodeId = episodeId;
             SeasonId = seasonId;
+        }
+
+        public EpisodeSource CopyWithOffset()
+        {
+            var copy = IsWeb ? new EpisodeSource(EpisodeId, SeasonId, Bvid, Part, Cid, Title, ShowTitle) :
+                new EpisodeSource(FilePath);
+            copy.Offset = Offset;
+            return copy;
         }
 
         public bool ResolvePlayback(BilibiliSample sample)

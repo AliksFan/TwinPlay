@@ -80,6 +80,11 @@ namespace TwinPlay
 
         public EpisodeSource SourceAt(int slot)
         {
+            return InCinema ? CinemaSourceAt(slot) : PersonalSourceAt(slot);
+        }
+
+        private EpisodeSource PersonalSourceAt(int slot)
+        {
             return slot > 0 && slot <= sources.Count ? sources[slot - 1] : null;
         }
 
@@ -123,11 +128,7 @@ namespace TwinPlay
         {
             var previous = state;
             state = next;
-            if (previous == null || previous.Slot != next.Slot)
-                RefreshRows(new[] { next.Slot - 1 });
-            // An extent update from another member should not release an active pointer gesture.
-            else if (previous.LastSlot != next.LastSlot && gesture == null)
-                RefreshRows(SelectedIndices());
+            ApplyViewing(next, previous);
             UpdateEpisodeMenu();
         }
 
@@ -158,34 +159,67 @@ namespace TwinPlay
 
         private void ChooseVideos(int slot)
         {
+            if (InShortVideo)
+                return;
             bool importing = slot == 0;
+            bool cinema = InCinema;
+            var table = cinema ? Cinema : null;
+            long localId = cinema && table.At(slot).Source.Kind == EpisodeKind.Local ? table.At(slot).Id : 0;
+            if (cinema && localId == 0 && !(importing ? canControl : CanSetCinema(slot)))
+                return;
             int room = roomGeneration;
             var dialog = new OpenFileDialog
             {
-                Title = importing ? "批量选入视频（替换本机分集表）" : "为第 " + slot + " 集选择本地视频",
+                Title = importing ? cinema ? "批量选入视频（替换共享分集表）" : "批量选入视频（替换本机分集表）" :
+                    "为第 " + slot + " 集选择本地视频",
                 Filter = "视频文件|" + string.Join(";", VideoExtensions.Select(extension => "*" + extension)) + "|所有文件|*.*",
                 Multiselect = importing,
                 CheckFileExists = true
             };
             if (dialog.ShowDialog(window) != true || room != roomGeneration)
                 return;
-            if (importing)
+            if (localId != 0)
             {
-                Import(dialog.FileNames);
+                if (InCinema && FindCinemaSlot(localId) != 0)
+                    BindCinemaSource(localId, new EpisodeSource(dialog.FileName));
+                else
+                    ShowCinemaFeedback("原条目已变更，请选择当前分集后补片。", true);
                 return;
             }
-
-            Replace(slot, new EpisodeSource(dialog.FileName));
+            if (cinema && !CheckCinemaTable(table))
+                return;
+            if (importing)
+                Import(dialog.FileNames);
+            else if (cinema)
+                SetCinemaSource(slot, new EpisodeSource(dialog.FileName));
+            else
+                Replace(slot, new EpisodeSource(dialog.FileName));
         }
 
         private void ChooseBilibili(int slot, BilibiliTarget target)
         {
+            if (InShortVideo)
+                return;
+            bool cinema = InCinema;
+            if (cinema && (!canControl || (target != BilibiliTarget.Append && !CanSetCinema(slot))))
+                return;
+            var table = cinema ? Cinema : null;
             int room = roomGeneration;
             long? episodeRun = state == null ? (long?)null : state.EpisodeRun;
             var existing = SourceAt(slot);
             var result = BilibiliDialog.Show(window, existing, replaceOnly: target == BilibiliTarget.SelectedSlot);
             if (room != roomGeneration || result == null)
                 return;
+            if (cinema)
+            {
+                if (!CheckCinemaTable(table))
+                    return;
+                if (target == BilibiliTarget.Append || result.All)
+                    AppendCinemaSources(result.Sources);
+                else
+                    SetCinemaSource(slot, result.Sources[0]);
+                return;
+            }
             if (target != BilibiliTarget.Append && !result.All)
             {
                 if (target == BilibiliTarget.CurrentMissing &&
@@ -221,12 +255,16 @@ namespace TwinPlay
             if (sorted.Length == 0 || sorted.Length > EpisodePlaylist.MaxSlots)
             {
                 feedback(sorted.Length == 0 ? "没有选中可导入的视频。" :
-                    "本机分集表最多支持 " + EpisodePlaylist.MaxSlots + " 格。", true);
+                    "分集表最多支持 " + EpisodePlaylist.MaxSlots + " 格。", true);
                 return;
             }
 
             Array.Sort(sorted, CompareNames);
-            ReplacePlaylist(sorted.Select(path => new EpisodeSource(path)), archive: true);
+            var replacement = sorted.Select(path => new EpisodeSource(path)).ToArray();
+            if (InCinema)
+                ReplaceCinemaPlaylist(replacement, archive: true);
+            else
+                ReplacePlaylist(replacement, archive: true);
         }
 
         private static int CompareNames(string left, string right)
@@ -240,6 +278,8 @@ namespace TwinPlay
 
         private bool CanClear(int[] selected)
         {
+            if (InCinema)
+                return canControl && selected.Any(index => Cinema.At(index + 1).Id != 0);
             return selected.Any(index => SourceAt(index + 1) != null);
         }
 
@@ -247,6 +287,11 @@ namespace TwinPlay
         {
             if (!CanClear(selected))
                 return;
+            if (InCinema)
+            {
+                ClearCinemaSlots(selected);
+                return;
+            }
             var replacement = sources.ToArray();
             foreach (int index in selected)
                 if (index < replacement.Length)
@@ -256,6 +301,8 @@ namespace TwinPlay
 
         private bool CanInsert(int[] selected)
         {
+            if (InCinema)
+                return canControl && selected.Length > 0 && Cinema.Length < EpisodePlaylist.MaxSlots;
             return selected.Length > 0 && Math.Max(sources.Count, selected.Last() + 1) < EpisodePlaylist.MaxSlots;
         }
 
@@ -263,6 +310,11 @@ namespace TwinPlay
         {
             if (!CanInsert(selected))
                 return;
+            if (InCinema)
+            {
+                InsertCinemaGap(selected.Last() + 1);
+                return;
+            }
             int index = selected.Last() + 1;
             var replacement = new List<EpisodeSource>(sources);
             while (replacement.Count < index)
@@ -273,24 +325,24 @@ namespace TwinPlay
 
         private void MoveSelected(int[] selected, int boundary)
         {
+            if (InCinema)
+            {
+                MoveCinema(selected, boundary);
+                return;
+            }
             if (selected.Length == 0)
                 return;
 
             // Room-only rows are empty until a local edit actually places a source there.
-            var moving = selected.Select(index => SourceAt(index + 1)).ToArray();
-            int destination = boundary - selected.Count(index => index < boundary);
-            int remainingCount = list.Items.Count - selected.Length;
-            destination = Math.Max(0, Math.Min(destination, remainingCount));
-            var movingIndices = new HashSet<int>(selected);
-            var reordered = Enumerable.Range(0, list.Items.Count).Where(index => !movingIndices.Contains(index))
-                .Select(index => SourceAt(index + 1)).ToList();
-            reordered.InsertRange(destination, moving);
+            int destination;
+            var reordered = MoveLayout(Enumerable.Range(1, list.Items.Count).Select(SourceAt).ToArray(),
+                selected, boundary, out destination);
             int lastSource = reordered.FindLastIndex(source => source != null);
             int length = Math.Max(sources.Count, lastSource + 1);
             if (selected[0] < sources.Count)
-                length = Math.Max(length, destination + moving.Length);
+                length = Math.Max(length, destination + selected.Length);
             reordered.RemoveRange(length, reordered.Count - length);
-            var newSelection = Enumerable.Range(destination, moving.Length).ToArray();
+            var newSelection = Enumerable.Range(destination, selected.Length).ToArray();
 
             if (reordered.SequenceEqual(sources))
             {
@@ -301,11 +353,26 @@ namespace TwinPlay
             ChangeSources(reordered, newSelection);
         }
 
+        private static List<T> MoveLayout<T>(IList<T> rows, int[] selected, int boundary, out int destination)
+        {
+            destination = Math.Max(0, Math.Min(boundary - selected.Count(index => index < boundary),
+                rows.Count - selected.Length));
+            var moving = new HashSet<int>(selected);
+            var reordered = rows.Where((row, index) => !moving.Contains(index)).ToList();
+            reordered.InsertRange(destination, selected.Select(index => rows[index]));
+            return reordered;
+        }
+
         private bool CanSwitch(int[] selected)
         {
             if (selected.Length != 1 || !canControl || state == null)
                 return false;
             int slot = selected[0] + 1;
+            if (InCinema)
+            {
+                long entry = Cinema.At(slot).Id;
+                return entry != 0 && entry != viewing.CurrentCinemaEntryId;
+            }
             if (slot > state.LastSlot || slot == state.Slot)
                 return false;
             var source = SourceAt(slot);
@@ -314,7 +381,11 @@ namespace TwinPlay
 
         private void SwitchSelected(int[] selected)
         {
-            if (CanSwitch(selected))
+            if (!CanSwitch(selected))
+                return;
+            if (InCinema)
+                editCinema(CinemaCommand.Select(Cinema.At(selected[0] + 1).Id), null);
+            else
                 request(PlaybackAction.SwitchEpisode, selected[0] + 1, state.EpisodeRun);
         }
 
@@ -363,18 +434,19 @@ namespace TwinPlay
                     list.SelectedItems.Add(list.Items[index]);
         }
 
-        private int RowCount { get { return Math.Max(sources.Count, state == null ? 1 : state.LastSlot); } }
+        private int RowCount { get { return InCinema ? Math.Max(1, Cinema.Length) : Math.Max(sources.Count, state == null ? 1 : state.LastSlot); } }
 
         private void RefreshRows(int[] selected, bool focusSelection = false)
         {
             int extent = RowCount;
-            Find<Button>("ClearPlaylist").IsEnabled = sources.Count > 0;
-            Find<Button>("OrderPlaylist").IsEnabled = sources.Count > 0;
+            UpdatePlaylistActions();
             bool focused = list.IsKeyboardFocusWithin || episodeMenu.IsKeyboardFocusWithin;
             int focusedIndex = RowIndex(Keyboard.FocusedElement as DependencyObject);
             EndEpisodeGesture();
             list.ItemsSource = Enumerable.Range(1, extent)
-                .Select(slot => new EpisodeRow(slot, SourceAt(slot), slot == CurrentSlot)).ToArray();
+                .Select(slot => new EpisodeRow(slot, SourceAt(slot),
+                    slot == CurrentSlot && (!InCinema || viewing.CurrentCinemaEntryId != 0),
+                    InCinema && Cinema.At(slot).Source.Kind == EpisodeKind.Local)).ToArray();
             SelectIndices(selected);
             int visibleIndex = focusSelection && list.SelectedIndex >= 0 ? list.SelectedIndex : focusedIndex;
             if (visibleIndex < 0 || visibleIndex >= extent)
@@ -410,12 +482,12 @@ namespace TwinPlay
                 get { return "第 " + Number + " 格，" + FileName + (IsCurrent ? "，当前分集" : ""); }
             }
 
-            internal EpisodeRow(int slot, EpisodeSource source, bool current)
+            internal EpisodeRow(int slot, EpisodeSource source, bool current, bool localMissing)
             {
                 Index = slot - 1;
                 Number = slot.ToString();
-                IsEmpty = source == null;
-                FileName = source == null ? "空位" : source.Label;
+                IsEmpty = source == null && !localMissing;
+                FileName = source == null ? localMissing ? "本地视频 · 待补片" : "空位" : source.Label;
                 Tooltip = source == null ? FileName : source.FilePath ?? FileName;
                 IsCurrent = current;
             }

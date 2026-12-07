@@ -35,6 +35,7 @@ namespace TwinPlay
         private readonly DispatcherTimer timer;
         private readonly Action<PlaybackAction, double, long> request;
         private readonly Action<long> reportVideoEnd;
+        private readonly Action<long> selectCinemaEntry;
         private LibVLC engine;
         private Task<LibVLC> engineOpening;
         private VideoView view;
@@ -68,10 +69,12 @@ namespace TwinPlay
         private bool updatingSlider;
         private int mediaGeneration;
 
-        public RoomPlayer(Window window, Action<PlaybackAction, double, long> request, Action<long> reportVideoEnd)
+        public RoomPlayer(Window window, Action<PlaybackAction, double, long> request, Action<long> reportVideoEnd,
+            Action<long> selectCinemaEntry)
         {
             this.request = request;
             this.reportVideoEnd = reportVideoEnd;
+            this.selectCinemaEntry = selectCinemaEntry;
             surface = (Grid)window.FindName("VideoSurface");
             surface.SizeChanged += delegate { LayoutLocalVideo(); };
             window.DpiChanged += delegate { LayoutLocalVideo(); };
@@ -90,6 +93,7 @@ namespace TwinPlay
             applyOffset = (Button)window.FindName("ApplyPersonalOffset");
             resetOffset = (Button)window.FindName("ResetPersonalOffset");
             InitializePlayerControls(window);
+            AttachShortPlayerControls();
             InitializeBiliQuality();
             applyOffset.Click += delegate { ApplyOffset(false); };
             resetOffset.Click += delegate { ApplyOffset(true); };
@@ -103,8 +107,8 @@ namespace TwinPlay
             };
 
             play.Click += delegate { TogglePlayback(); };
-            previousEpisode.Click += delegate { RequestRoomControl(PlaybackAction.PreviousEpisode, state.PreviousSlot); };
-            nextEpisode.Click += delegate { RequestRoomControl(PlaybackAction.NextEpisode, state.NextSlot); };
+            previousEpisode.Click += delegate { NavigateEpisode(false); };
+            nextEpisode.Click += delegate { NavigateEpisode(true); };
             slider.PreviewMouseLeftButtonDown += StartSeek;
             slider.PreviewMouseMove += MoveSeek;
             slider.PreviewMouseLeftButtonUp += FinishSeek;
@@ -126,6 +130,26 @@ namespace TwinPlay
                     engine.Dispose();
             };
             UpdateControls();
+        }
+
+        private void NavigateEpisode(bool forward)
+        {
+            if (!canControl || state == null)
+                return;
+            if (state.Viewing != null && state.Viewing.Mode == RoomMode.Cinema)
+            {
+                long entry = CinemaNavigationTarget(state, forward);
+                if (entry != 0)
+                    selectCinemaEntry(entry);
+                return;
+            }
+            RequestRoomControl(forward ? PlaybackAction.NextEpisode : PlaybackAction.PreviousEpisode,
+                forward ? state.NextSlot : state.PreviousSlot);
+        }
+
+        private static long CinemaNavigationTarget(PlaybackState displayed, bool forward)
+        {
+            return displayed.Viewing.Cinema.At(forward ? displayed.NextSlot : displayed.PreviousSlot).Id;
         }
 
         private bool CanOperate
@@ -191,10 +215,30 @@ namespace TwinPlay
         public void SetState(PlaybackState next, EpisodeSource selected, bool reopen = false,
             bool joining = false, bool holdFrame = false)
         {
-            bool newEpisode = state == null || state.Slot != next.Slot || !joining && state.EpisodeRun != next.EpisodeRun;
+            var oldView = state == null ? null : state.Viewing;
+            var nextView = next.Viewing;
+            var oldMode = oldView == null ? RoomMode.Free : oldView.Mode;
+            var nextMode = nextView == null ? RoomMode.Free : nextView.Mode;
+            if (nextMode != RoomMode.ShortVideo)
+                douyinRetriedSelection = -1;
+            bool cinema = oldMode == RoomMode.Cinema && nextMode == RoomMode.Cinema;
+            bool sameCinemaEntry = cinema && oldView.CurrentCinemaEntryId == nextView.CurrentCinemaEntryId &&
+                oldView.CinemaFinished == nextView.CinemaFinished;
+            var shortWork = nextMode == RoomMode.ShortVideo ? nextView.Short.Work : null;
+            var oldShortWork = oldMode == RoomMode.ShortVideo ? oldView.Short.Work : null;
+            bool sameShortWork = shortWork != null && oldShortWork != null && shortWork.Url == oldShortWork.Url;
+            DouyinWork selectedDouyin = null;
+            if (shortWork != null && shortWork.Platform == ShortPlatform.Douyin)
+                DouyinWork.TryParse(shortWork.DouyinId, out selectedDouyin);
+            bool slotChanged = state == null || state.Slot != next.Slot;
+            bool newEpisode = state == null || oldMode != nextMode || slotChanged && !sameCinemaEntry ||
+                cinema && !sameCinemaEntry || !joining && !sameShortWork && state.EpisodeRun != next.EpisodeRun;
             bool moved = joining || state == null || state.Timeline != next.Timeline;
             bool changed = moved || state.Playing != next.Playing;
-            bool sourceChanged = !ReferenceEquals(source, selected);
+            bool sourceChanged = !ReferenceEquals(source, selected) ||
+                (douyinWork == null ? null : douyinWork.Id) != (selectedDouyin == null ? null : selectedDouyin.Id);
+            if (sameShortWork && oldView.Short.Selection != nextView.Short.Selection)
+                ResetWorkSocial();
             state = next;
             holdingForSolo = false;
 
@@ -203,10 +247,17 @@ namespace TwinPlay
                 source = selected;
                 ResetOffsetInput();
                 UpdateAlignmentIdentity();
+                if (selectedDouyin != null)
+                {
+                    OpenDouyin(selectedDouyin, TakeShortPreload(shortWork));
+                    return;
+                }
                 if (selected != null && selected.IsAvailable)
                 {
                     if (selected.IsWeb)
-                        OpenWeb(selected);
+                    {
+                        OpenWeb(selected, TakeShortPreload(shortWork));
+                    }
                     else
                         OpenMedia(selected.FilePath);
                     return;
@@ -217,13 +268,20 @@ namespace TwinPlay
                 UpdateControls();
                 return;
             }
+            if (slotChanged && sameCinemaEntry)
+            {
+                SetEpisodeLabel(mediaPart, mediaDetail);
+                UpdateAlignmentIdentity();
+                if (source == null || !source.IsAvailable)
+                    ShowMissingSource();
+            }
             if (joining)
                 UpdateAlignmentIdentity();
             if (changed)
             {
                 webSerial++;
                 webSampleAfter = 0;
-                if (moved && web != null)
+                if (moved && (web != null || douyin != null))
                     atEnd = false;
             }
             if (holdFrame)
@@ -239,28 +297,55 @@ namespace TwinPlay
 
         private void ShowMissingSource()
         {
+            var viewing = state.Viewing;
+            if (viewing != null && viewing.Mode == RoomMode.Cinema)
+            {
+                bool local = viewing.Cinema.At(state.Slot).Source.Kind == EpisodeKind.Local &&
+                    viewing.CurrentCinemaEntryId != 0;
+                SetMediaName(local ? "待补片" : "放映厅");
+                ShowMessage(viewing.CinemaFinished ? "分集已播完" : local ? "为共享分集第 " + state.Slot + " 格选择本地视频。" :
+                    "共享分集第 " + state.Slot + " 格为空。", offerSelection: local);
+                return;
+            }
+            if (viewing != null && viewing.Mode == RoomMode.ShortVideo)
+            {
+                SetMediaName("短视频");
+                ShowMessage(viewing.Short.Work == null ? "等待带刷成员选择下一条。" : "暂时无法打开房间指定的作品。");
+                return;
+            }
             bool empty = !inRoom && state.Slot == 1 && state.LastSlot == 1;
             SetMediaName(empty ? "" : "待选片");
             ShowMessage(empty ? "" : "本机还没有第 " + state.Slot + " 集。", offerSelection: true);
         }
 
-        private async void OpenWeb(EpisodeSource selected)
+        private async void OpenWeb(EpisodeSource selected, ShortPreload prepared = null)
         {
             var openingGeneration = mediaGeneration + 1;
             CloseMedia();
             if (mediaGeneration != openingGeneration)
+            {
+                if (prepared != null)
+                    ReleaseShortPreload(prepared);
                 return;
-            var opened = new BilibiliBrowser(watchInput: true);
+            }
+            var opened = prepared == null ? new BilibiliBrowser(watchInput: true, shortVideo: IsShortVideo) : prepared.Bilibili;
             web = opened;
             opened.MediaInput += OnMediaInput;
-            surface.Children.Add(opened.View);
+            opened.ShortcutInput += OnWebShortcut;
+            if (prepared == null)
+                surface.Children.Add(opened.View);
+            else
+                opened.View.IsEnabled = true;
             SetMediaName(selected.ShowTitle ?? selected.Title ?? selected.WebIdentity, selected.PartLabel,
                 selected.ShowTitle != null && selected.Title != selected.ShowTitle ? selected.Title : null);
             webOpening = PlaybackState.Now;
+            TrackShortOpening(prepared);
             ShowMessage("正在打开 B 站视频…");
             UpdateControls();
-            if (web == opened)
+            if (web == opened && prepared == null)
                 await opened.OpenAsync(selected);
+            if (web == opened && prepared != null)
+                UpdateWeb();
         }
 
         private void ToggleWebSettings()
@@ -291,6 +376,12 @@ namespace TwinPlay
             var browser = web;
             if (browser == null || state == null || holdingForSolo)
                 return;
+            if (ShouldRetryShortCold(browser.Error != null))
+            {
+                RoomLog.Write("SHORT_PRELOAD_REOPEN url=" + openingShortUrl);
+                OpenWeb(source);
+                return;
+            }
             var now = PlaybackState.Now;
             if (browser.Error != null)
             {
@@ -308,7 +399,7 @@ namespace TwinPlay
             if (duration == 0 && webAccess == null && now - webOpening > 25 && !browser.Settings)
                 ShowMessage("B 站视频还未就绪。可检查网络、登录状态或重新打开片源。");
             ExpireWebQuality(now);
-            if (webSampling == browser || now < webSampleAfter)
+            if (ShortHandoffPending || webSampling == browser || now < webSampleAfter)
                 return;
             var room = state;
             var serial = webSerial;
@@ -322,8 +413,9 @@ namespace TwinPlay
             try
             {
                 sample = await browser.StepAsync(target, localPlay, serial, source.Cid == 0, room.Rate,
-                    volume.Value / 100, muted, webSubtitle, danmakuOptions: danmakuPanel.IsVisible,
-                    quality: quality, qualityRequest: qualityRequest);
+                    volume.Value / 100, muted || !shortForegroundRevealed && openingShortUrl != null, webSubtitle,
+                    danmakuOptions: danmakuPanel.IsVisible,
+                    quality: quality, qualityRequest: qualityRequest, measurePresentation: shortForegroundRevealed);
             }
             finally { if (webSampling == browser) webSampling = null; }
             if (web != browser || serial != webSerial || sample == null || holdingForSolo)
@@ -353,6 +445,12 @@ namespace TwinPlay
                     source.ShowTitle != null && source.Title != source.ShowTitle ? source.Title : null);
             if (sample.Mismatch || sample.MissingPart || source.Cid != 0 && sample.Cid != 0 && sample.Cid != source.Cid)
             {
+                if (ShouldRetryShortCold(true))
+                {
+                    RoomLog.Write("SHORT_PRELOAD_REOPEN url=" + openingShortUrl);
+                    OpenWeb(source);
+                    return;
+                }
                 ResetWebSubtitles();
                 ResetWebQuality();
                 DisableDanmaku("正在恢复指定分集，弹幕设置暂不可用。");
@@ -396,6 +494,8 @@ namespace TwinPlay
             bool shouldPlay = localPlay && target < sample.Duration && !sample.Ended;
             bool applied = sample.Ready && sample.Paused == !shouldPlay &&
                 (sample.Ended || Math.Abs(sample.Position - LocalPosition(target, sample.Duration)) < (shouldPlay ? 1 : 0.27));
+            if (applied)
+                ObserveShortForeground(browser.View, sample.Frames, sample.Presented);
             if (opening)
             {
                 if (!applied)
@@ -568,17 +668,30 @@ namespace TwinPlay
             view.Margin = new Thickness(-extraX, -extraY, -extraX, -extraY);
         }
 
+        private string mediaPart;
+        private string mediaDetail;
+
         private void SetMediaName(string title, string part = null, string detail = null)
         {
-            Find<Border>("SourceTitle").Visibility = title.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            Find<Border>("SourceTitle").Visibility = IsShortVideo || title.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             name.Text = title;
+            mediaPart = part;
+            mediaDetail = detail;
+            SetEpisodeLabel(part, detail);
+        }
+
+        private void SetEpisodeLabel(string part, string detail)
+        {
             string slot = "第 " + state.Slot + " 集";
+            if (state.Viewing != null && state.Viewing.Mode == RoomMode.ShortVideo)
+                slot = "短视频";
             string label = part ?? slot;
             if (!string.IsNullOrWhiteSpace(detail))
                 label += " · " + detail;
             if (part != null && part != slot)
                 label += " · " + slot;
             episodeName.Text = label;
+            episodeName.Visibility = IsShortVideo && name.Text == label ? Visibility.Collapsed : Visibility.Visible;
             System.Windows.Automation.AutomationProperties.SetHelpText(episodeName, slot);
         }
 
@@ -587,6 +700,15 @@ namespace TwinPlay
             message.Text = text;
             message.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             Find<WrapPanel>("ChooseMissing").Visibility = offerSelection ? Visibility.Visible : Visibility.Collapsed;
+            var viewing = state == null ? null : state.Viewing;
+            bool cinema = viewing != null && viewing.Mode == RoomMode.Cinema;
+            if (IsShortVideo)
+                Find<WrapPanel>("ChooseMissing").Visibility = Visibility.Collapsed;
+            Find<Button>("RetryShortWork").Visibility = IsShortVideo && offerSelection && viewing.Short.Work != null ?
+                Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("ChooseMissingBilibili").Visibility = cinema ? Visibility.Collapsed : Visibility.Visible;
+            Find<Button>("ChooseMissingVideo").Visibility = !cinema || viewing.Cinema.At(state.Slot).Source.Kind == EpisodeKind.Local ?
+                Visibility.Visible : Visibility.Collapsed;
             cover.Visibility = Visibility.Visible;
             ShowPlaybackControls();
         }
@@ -596,11 +718,18 @@ namespace TwinPlay
             cover.Visibility = Visibility.Collapsed;
             if (web != null)
                 web.View.Visibility = Visibility.Visible;
+            if (douyin != null)
+                douyin.View.Visibility = Visibility.Visible;
             ShowPlaybackControls();
         }
 
         private void CloseMedia()
         {
+            openingShortUrl = null;
+            shortOpeningPath = ShortOpeningPath.Cold;
+            shortHandoffPending = null;
+            shortForegroundDecoded = shortForegroundPresented = false;
+            ClosePlatformEffects();
             ResetSubtitles();
             appliedRate = 0;
             ResetDanmaku();
@@ -658,6 +787,11 @@ namespace TwinPlay
             if (web != null)
             {
                 UpdateWeb();
+                return;
+            }
+            if (douyin != null)
+            {
+                UpdateDouyin();
                 return;
             }
             var nativeState = player == null ? VLCState.NothingSpecial : player.State;
@@ -816,9 +950,11 @@ namespace TwinPlay
             UpdateSharedControls();
             play.IsEnabled = slider.IsEnabled = CanOperate;
             bool canSwitchEpisode = !holdingForSolo && canControl && state != null && (web == null || !web.Settings);
+            previousEpisode.Visibility = nextEpisode.Visibility = IsShortVideo ? Visibility.Collapsed : Visibility.Visible;
             previousEpisode.IsEnabled = canSwitchEpisode && state.PreviousSlot != 0;
             nextEpisode.IsEnabled = canSwitchEpisode && state.NextSlot != 0;
-            offsetInput.IsEnabled = applyOffset.IsEnabled = resetOffset.IsEnabled = inRoom && source != null && !holdingForSolo;
+            offsetInput.IsEnabled = applyOffset.IsEnabled = resetOffset.IsEnabled = inRoom && !IsShortVideo && source != null && !holdingForSolo;
+            UpdatePlatformInteractionButton();
             if (!CanOperate && dragging)
                 slider.ReleaseMouseCapture();
             var icon = state != null && state.Playing ? PauseIcon : PlayIcon;
@@ -830,10 +966,10 @@ namespace TwinPlay
             var text = inRoom ? canControl ? "可控制播放" : "跟随观看" : "单人观看";
             if (state != null)
                 text += (inRoom ? " · 房间" : " · ") + (state.Playing ? "播放中" : "已暂停");
-            if (inRoom && source != null)
+            if (inRoom && !IsShortVideo && source != null)
                 text += " · 个人偏移 " + SignedOffset(PersonalOffset) + " 秒";
             if (atEnd)
-                text += web == null ? " · 本地视频已结束" : " · B 站视频已结束";
+                text += douyin != null ? " · 抖音视频已结束" : web == null ? " · 本地视频已结束" : " · B 站视频已结束";
             else if (state != null && source != null && state.PositionAt(PlaybackState.Now) + PersonalOffset < 0)
                 text += " · 等待片头";
             if (offsetInvalid)
@@ -841,7 +977,7 @@ namespace TwinPlay
             if (subtitleError != null)
                 text += " · " + subtitleError;
             // The native presenter draws above WPF while it loads the first frame.
-            if (web != null && !web.Settings && duration == 0 && web.View.IsVisible)
+            if (duration == 0 && (web != null && !web.Settings && web.View.IsVisible || douyin != null))
                 text += " · " + message.Text;
             if (status.Text != text)
                 status.Text = text;

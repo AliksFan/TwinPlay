@@ -85,13 +85,11 @@ namespace TwinPlay
                     volumeFlyout.Visibility = Visibility.Visible;
                     return;
                 }
-                muted = !muted;
-                ApplyAudio();
-                UpdateAudioButton();
+                ToggleMute();
             };
             InitializeSettings();
-            Find<Button>("ShowMembers").Click += delegate { CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); };
-            Find<Button>("ShowEpisodes").Click += delegate { CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); };
+            Find<Button>("ShowMembers").Click += delegate { CloseWorkSocial(); CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); CloseViewingFlyout(); };
+            Find<Button>("ShowEpisodes").Click += delegate { CloseWorkSocial(); CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); CloseViewingFlyout(); };
             returnFromWeb.Click += delegate { ToggleWebSettings(); };
             volume.PreviewMouseLeftButtonDown += BeginVolumeDrag;
             volume.PreviewMouseMove += MoveVolumeDrag;
@@ -155,6 +153,11 @@ namespace TwinPlay
             timer.Start();
         }
 
+        public void RefreshCinemaControls()
+        {
+            ShowPlaybackControls();
+        }
+
         public void ShowRoomFeedback(string text, Brush foreground)
         {
             var label = Find<TextBlock>("RoomFeedbackText");
@@ -166,6 +169,8 @@ namespace TwinPlay
 
         private void DismissPanels()
         {
+            CloseWorkSocial();
+            CloseViewingFlyout();
             CloseVolumeFlyout();
             sidebar.Visibility = Visibility.Collapsed;
             CloseMore();
@@ -181,7 +186,9 @@ namespace TwinPlay
             chrome.Background = open ? Brushes.Transparent : SurfaceInput;
             windowChrome.SetOverlayClickThrough(open);
             sourceBar.Visibility = Visibility.Visible;
-            playbackBar.Visibility = Find<Border>("SourceTitle").Visibility =
+            Find<Border>("SourceTitle").Visibility = open || IsShortVideo || name.Text.Length == 0 ?
+                Visibility.Collapsed : Visibility.Visible;
+            playbackBar.Visibility =
                 Find<StackPanel>("RoomEpisodeCommands").Visibility = Find<Border>("WindowCommandDivider").Visibility =
                 open ? Visibility.Collapsed : Visibility.Visible;
             returnFromWeb.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
@@ -198,7 +205,7 @@ namespace TwinPlay
             if (web != null && web.Settings)
                 return;
             if (keyboardNavigation && chrome.IsKeyboardFocusWithin && !Chat.HasFocus && !volumeControl.IsMouseOver &&
-                !morePanel.IsVisible && !danmakuPanel.IsVisible)
+                !ShortcutPanelsOpen && !volumeFlyout.IsKeyboardFocusWithin)
                 Keyboard.Focus(chrome);
             keyboardNavigation = false;
             ShowPlaybackControls();
@@ -222,6 +229,12 @@ namespace TwinPlay
             if (!start.HasValue || args.OriginalSource != chrome)
                 return;
             var end = args.GetPosition(chrome);
+            if (CanSwipeSurface() && IsUpwardSwipe(start.Value, end))
+            {
+                InvokeShortSwipe();
+                args.Handled = true;
+                return;
+            }
             if (Math.Abs(end.X - start.Value.X) < SystemParameters.MinimumHorizontalDragDistance &&
                 Math.Abs(end.Y - start.Value.Y) < SystemParameters.MinimumVerticalDragDistance)
             {
@@ -265,12 +278,20 @@ namespace TwinPlay
                 mainWindow.Close();
                 return;
             }
+            if (WorkSocialOpen)
+            {
+                if (args.Key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None)
+                {
+                    CloseWorkSocial(restoreFocus: true);
+                    args.Handled = true;
+                    return;
+                }
+                return;
+            }
             if (web != null && web.Settings)
                 return;
             lastActivity = PlaybackState.Now;
-            bool playerFocused = (args.OriginalSource == chrome || args.OriginalSource == videoArea ||
-                args.OriginalSource == mainWindow) && !morePanel.IsVisible && !danmakuPanel.IsVisible && !sidebar.IsVisible;
-            if (Chat.HandleKey(args, playerFocused))
+            if (Chat.HandleComposerKey(args))
             {
                 args.Handled = true;
                 return;
@@ -306,12 +327,16 @@ namespace TwinPlay
                 return;
             if (args.Key == Key.Escape)
             {
+                if (morePanel.IsVisible && settingsPage == shortcutPage && listeningSlot != null)
+                    return; // The focused slot cancels capture before Escape goes back to settings.
                 if (volumeFlyout.IsVisible)
                 {
                     keyboardNavigation = false;
                     Keyboard.Focus(audioButton);
                     CloseVolumeFlyout();
                 }
+                else if (ViewingFlyout.IsVisible)
+                    CloseViewingFlyout(restoreFocus: true);
                 else if (danmakuPanel.IsVisible)
                     CloseDanmaku(returnToMore: true);
                 else if (morePanel.IsVisible)
@@ -334,31 +359,19 @@ namespace TwinPlay
                 args.Handled = true;
                 return;
             }
-            bool introKey = args.Key == Key.O || args.Key == Key.ImeProcessed && args.ImeProcessedKey == Key.O;
-            if (introKey && !(Keyboard.FocusedElement is TextBoxBase))
-            {
-                args.Handled = true;
-                if (!args.IsRepeat)
-                    OnMediaInput("skipIntro");
-                return;
-            }
-            if (args.OriginalSource != chrome && args.OriginalSource != videoArea && args.OriginalSource != mainWindow)
-                return;
-            string action;
-            switch (args.Key)
-            {
-                case Key.Space: action = "playbackToggle"; break;
-                case Key.Left: action = "seekBack"; break;
-                case Key.Right: action = "seekForward"; break;
-                default: return;
-            }
-            args.Handled = true;
-            if (!args.IsRepeat)
-                OnMediaInput(action);
+            if (!ShortcutPanelsOpen && IsShortcutTarget(args.OriginalSource, args.Key))
+                args.Handled = InvokeShortcut(args.Key, args.IsRepeat);
         }
 
         private void OnMediaInput(string action)
         {
+            if (action == "closeWorkSocial")
+            {
+                CloseWorkSocial(restoreFocus: true);
+                return;
+            }
+            if (WorkSocialOpen && action != "pointerMove")
+                return;
             if (web != null && web.Settings)
                 return;
             if (action == "pointerMove")
@@ -374,20 +387,6 @@ namespace TwinPlay
             ShowPlaybackControls();
             switch (action)
             {
-                case "openChat":
-                    if (!morePanel.IsVisible && !danmakuPanel.IsVisible && !sidebar.IsVisible)
-                        Chat.OpenComposer();
-                    break;
-                case "playbackToggle": TogglePlayback(); break;
-                case "skipIntro":
-                    if (CanOperate && state.SkipIntroSeconds > 0)
-                        RequestRoomControl(PlaybackAction.SkipIntro, 0);
-                    break;
-                case "seekBack":
-                case "seekForward":
-                    if (CanOperate)
-                        RequestRoomControl(PlaybackAction.SeekRelative, action == "seekBack" ? -5 : 5);
-                    break;
                 case "fullscreenToggle": SetFullscreen(!windowChrome.Fullscreen); break;
                 case "fullscreenExit": SetFullscreen(false); break;
             }
@@ -414,10 +413,11 @@ namespace TwinPlay
         private void UpdateSharedControls()
         {
             bool media = source != null && source.IsAvailable && (web == null || !web.Settings);
-            if (!media)
+            bool playableSurface = media || douyin != null && duration > 0;
+            if (!playableSurface)
                 CloseVolumeFlyout();
-            audioButton.IsEnabled = volume.IsEnabled = media;
-            fullscreenButton.IsEnabled = media || windowChrome.Fullscreen;
+            audioButton.IsEnabled = volume.IsEnabled = playableSurface;
+            fullscreenButton.IsEnabled = playableSurface || windowChrome.Fullscreen;
             danmakuButton.IsEnabled = media && web != null;
             UpdateSettings(media);
             UpdateBiliQualityControl();
@@ -428,6 +428,13 @@ namespace TwinPlay
             speakerIcon.Data = muted || volume.Value == 0 ? SilentSpeaker : Speaker;
             volumeLabel.Text = volume.Value.ToString("0", CultureInfo.InvariantCulture);
             AutomationProperties.SetName(audioButton, muted ? "本机音量 · 已静音" : "本机音量");
+        }
+
+        private void ToggleMute()
+        {
+            muted = !muted;
+            ApplyAudio();
+            UpdateAudioButton();
         }
 
         private void CloseVolumeFlyout()
@@ -489,10 +496,9 @@ namespace TwinPlay
                 player.Mute = muted || openDeadline != 0;
             }
             if (web != null)
-            {
                 web.SetMuted(muted || web.Settings || duration == 0);
+            if (web != null || douyin != null)
                 webSampleAfter = 0;
-            }
         }
 
         private void SetFullscreen(bool enable)
@@ -503,7 +509,7 @@ namespace TwinPlay
             DismissPanels();
             fullscreenIcon.Data = enable ? ShrinkIcon : ExpandIcon;
             AutomationProperties.SetName(fullscreenButton, enable ? "退出全屏" : "全屏");
-            fullscreenButton.ToolTip = enable ? "退出全屏（Esc 或双击）" : "全屏（双击画面）";
+            UpdateFullscreenHint();
             ShowPlaybackControls();
             chrome.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
             {
@@ -556,6 +562,7 @@ namespace TwinPlay
             if (visible)
                 sourceBar.Visibility = playbackBar.Visibility = Visibility.Visible;
             sourceBar.IsHitTestVisible = playbackBar.IsHitTestVisible = visible;
+            UpdatePlatformInteractionButton();
             MoveControlBar(sourceBar, topControlsOffset, -ControlsTravel, visible, animate);
             MoveControlBar(playbackBar, bottomControlsOffset, ControlsTravel, visible, animate, () =>
             {
@@ -604,6 +611,7 @@ namespace TwinPlay
             }
             if (dragging || Mouse.Captured != null && chrome.IsMouseCaptureWithin || sourceBar.IsMouseOver ||
                 playbackBar.IsMouseOver || sidebar.IsVisible || morePanel.IsVisible || danmakuPanel.IsVisible || volumeFlyout.IsVisible ||
+                ViewingFlyout.IsVisible || ShortRailActive ||
                 biliQualityMenu != null && biliQualityMenu.IsOpen ||
                 keyboardNavigation && PlaybackBarHasFocus)
             {

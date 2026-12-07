@@ -1,0 +1,124 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<style>
+html, body { margin:0; overflow:hidden; background:#08090a; }
+body { visibility:hidden; }
+#frame { visibility:visible; position:fixed; inset:0; z-index:2147483647; object-fit:contain; width:100vw; height:100vh; }
+.so-fixture-panel { width:320px; }
+.SoCg1WZL { display:none; }
+</style>
+<body>
+<video id="frame"></video>
+<script>
+const counts = window.fixtureCounts = { like:0, favorite:0, send:0, confirm:0, bulkLike:0 };
+const work = new URL(location.href).searchParams.get('modal_id');
+const bili = location.hostname === 'www.bilibili.com';
+const bangumi = location.pathname.startsWith('/bangumi/');
+const detail = !bili && location.pathname.startsWith('/video/');
+window.fixtureIdentity = true;
+const content = document.createElement('div');
+content.innerHTML = bangumi ? `
+    <div class="toolbar">
+      <button id="like_info" title="点赞（Q）">赞</button>
+      <button id="ogv_weslie_tool_favorite_info" title="收藏（E）">藏</button>
+    </div>
+    <div id="comment-module" class="so-fixture-panel"><bili-comments></bili-comments></div>` : bili ? `
+    <div class="video-toolbar-container">
+      <button class="video-like" title="点赞（Q）">赞</button>
+      <button class="video-fav" title="收藏（E）">藏</button>
+    </div>
+    <div id="commentapp" class="so-fixture-panel"><bili-comments></bili-comments></div>` : `
+    <header id="douyin-header"><span data-e2e="live-avatar"><img src="data:,"></span></header>
+    <div data-e2e="modal-video-container">
+      <div data-e2e="feed-active-video" data-e2e-vid="${work}" class="video_${work}">
+        <button data-e2e="video-player-digg" data-e2e-state="video-player-no-digged">赞</button>
+        <button data-e2e="feed-comment-icon">评</button>
+        <div>
+          <button data-e2e="video-player-collect" data-e2e-state="video-player-no-collect">藏</button>
+          <div class="_KRDPUZX semi-always-dark SoCg1WZL">
+            <span>选择收藏夹</span>
+            <label><input type="checkbox">示例收藏夹</label>
+            <button class="confirm">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+if (detail) content.innerHTML = `
+    <header id="douyin-header"><span data-e2e="live-avatar"><img src="data:,"></span></header>
+    <div data-e2e="video-detail">
+      <div data-e2e="player-container" class="video_7516480886684568891"></div>
+      <div data-e2e="detail-video-info" data-e2e-aweme-id="7516480886684568891">
+        <div class="NoBOOMd6">
+          <div class="o2tLobnl">177</div><div class="o2tLobnl">28</div><div class="o2tLobnl">5</div>
+          <div data-e2e="video-share-icon-container">16</div>
+        </div>
+      </div>
+      <div id="merge-all-comment-container"></div>
+    </div>`;
+document.body.append(content);
+const commentMarkup = '<div id="title" data-e2e="comment-title">评论</div><div data-e2e="comment-list"><p data-e2e="comment-item">第一条评论</p></div>' +
+    '<textarea aria-label="写评论"></textarea><button class="send">发送</button>';
+const bindComment = scope => scope.querySelector('button.send').onclick = () => {
+    if (scope.querySelector('textarea').value === '本地模拟评论') counts.send++;
+};
+const bindFavorite = scope => scope.querySelector('button.confirm').onclick = () => {
+    if (scope.querySelector('input').checked) counts.confirm++;
+};
+if (bili) {
+    const shadow = document.querySelector('bili-comments').attachShadow({mode:'open'});
+    shadow.innerHTML = commentMarkup;
+    bindComment(shadow);
+    const like = document.querySelector('.video-like,#like_info');
+    function toggleLike(event) {
+        counts.like++;
+        event.currentTarget.classList.toggle('on');
+    }
+    if (bangumi) {
+        let held;
+        like.addEventListener('mousedown', () => { held = setTimeout(() => counts.bulkLike++, 800); });
+        like.addEventListener('mouseup', event => {
+            clearTimeout(held);
+            if (held) toggleLike(event);
+            held = null;
+        });
+    } else like.onclick = toggleLike;
+    document.querySelector('.video-fav,#ogv_weslie_tool_favorite_info').onclick = () => {
+        counts.favorite++;
+        const picker = document.createElement('div');
+        picker.className = 'collection-m-exp';
+        picker.innerHTML = '<div class="title">添加到收藏夹<button class="close">关闭</button></div>' +
+            '<div class="group-list"><label><input type="checkbox">示例收藏夹</label></div><button class="confirm">确定</button>';
+        document.body.append(picker);
+        picker.querySelector('button.close').onclick = () => picker.remove();
+        bindFavorite(picker);
+    };
+} else if (detail) {
+    const [like,,favorite] = document.querySelector('.NoBOOMd6').children;
+    like.onclick = () => { counts.like++; like.classList.toggle('YY2jg5f8'); };
+    favorite.onclick = () => counts.favorite++;
+    const comments = document.querySelector('#merge-all-comment-container');
+    comments.innerHTML = commentMarkup;
+    bindComment(comments);
+} else {
+    document.querySelector('[data-e2e="video-player-digg"]').onclick = event => {
+        counts.like++;
+        const node = event.currentTarget;
+        node.dataset.e2eState = counts.like % 2 ? 'video-player-is-digged' : 'video-player-no-digged';
+    };
+    const picker = document.querySelector('._KRDPUZX');
+    const star = document.querySelector('[data-e2e="video-player-collect"]');
+    star.onclick = () => counts.favorite++;
+    star.addEventListener('mouseenter', () => picker.classList.remove('SoCg1WZL'));
+    star.addEventListener('mouseleave', () => picker.classList.add('SoCg1WZL'));
+    bindFavorite(picker);
+    document.querySelector('[data-e2e="feed-comment-icon"]').onclick = () => {
+        const mounted = document.querySelector('#merge-all-comment-container');
+        if (mounted) { mounted.remove(); return; }
+        const comments = document.createElement('div');
+        comments.id = 'merge-all-comment-container';
+        comments.innerHTML = commentMarkup;
+        document.querySelector('[data-e2e="modal-video-container"]').append(comments);
+        bindComment(comments);
+    };
+}
+</script>
+</body></html>

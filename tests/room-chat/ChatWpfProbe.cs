@@ -61,7 +61,8 @@ internal static class ChatWpfProbe
         Require((int)Field(profile, "FontSize") == 16 && (int)Field(profile, "Lifetime") == 8 &&
             (int)Field(profile, "Limit") == 4 && !(bool)Field(profile, "Right"), "default chat settings");
         Require(rows.Children.Count == 0, "empty room");
-        Require(KeyAt(overlay, chrome, Key.Enter, true) && input.IsVisible, "Enter opens the composer");
+        Call(overlay, "OpenComposer");
+        Require(input.IsVisible, "opens the composer");
         var choices = (WrapPanel)Field(overlay, "faceChoices");
         window.Width = 260;
         window.Height = 280;
@@ -83,8 +84,9 @@ internal static class ChatWpfProbe
         window.Height = 560;
         Pump(100);
         input.Text = "中 文";
-        Require(KeyAt(overlay, chrome, Key.Escape, true) && !input.IsVisible, "Escape closes the composer");
-        Require(KeyAt(overlay, chrome, Key.Enter, true) && input.Text == "中 文", "reopened draft");
+        Require(KeyAt(overlay, chrome, Key.Escape) && !input.IsVisible, "Escape closes the composer");
+        Call(overlay, "OpenComposer");
+        Require(input.IsVisible && input.Text == "中 文", "reopened draft");
         input.Select(1, 0);
         Call(overlay, "ToggleFaces");
         Require(choices.Children.Count == 14, "one panel has both kinds of choices");
@@ -104,7 +106,7 @@ internal static class ChatWpfProbe
         Require(sent == 1 && token != Guid.Empty && body == expected, "single submission with combined emoji");
         AddEntry(overlay, entryType, 1, self, token, body);
         Require(!input.IsVisible && input.Text.Length == 0, "acknowledgement clears and closes the composer");
-        log.WriteLine("PASS Enter opens, Escape retains draft, emoji and kaomoji insert at caret, composition guard blocks submission, one send is acknowledged. WPF-level input only.");
+        log.WriteLine("PASS Opening the composer, Escape retains draft, emoji and kaomoji insert at caret, composition guard blocks submission, one send is acknowledged. WPF-level input only.");
 
         window.UpdateLayout();
         var row = (Border)rows.Children[0];
@@ -196,11 +198,10 @@ internal static class ChatWpfProbe
         return AutomationProperties.GetAutomationId(((Grid)row.Child).Children[1]);
     }
 
-    private static bool KeyAt(object overlay, System.Windows.Media.Visual source, Key key, bool playerIsFocused)
+    private static bool KeyAt(object overlay, System.Windows.Media.Visual source, Key key)
     {
-        return (bool)Call(overlay, "HandleKey",
-            new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(source), Environment.TickCount, key),
-            playerIsFocused);
+        return (bool)Call(overlay, "HandleComposerKey",
+            new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(source), Environment.TickCount, key));
     }
 
     private static void Click(Button button) { button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button)); }

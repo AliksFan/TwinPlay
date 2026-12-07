@@ -117,6 +117,19 @@ namespace TwinPlay
                 return CanInsert(selected);
             if (item == switchEpisode)
                 return CanSwitch(selected);
+            if (InCinema)
+            {
+                if (item == moveUp || item == moveDown)
+                    return CanMoveCinema(selected, item == moveUp ? -1 : 1);
+                if (selected.Length != 1)
+                    return false;
+                int slot = selected[0] + 1;
+                bool fill = Cinema.At(slot).Source.Kind == EpisodeKind.Local;
+                var action = AutomationProperties.GetAutomationId(item);
+                if (action == "ReplaceEpisodeBilibili")
+                    return CanSetCinema(slot);
+                return fill || CanSetCinema(slot);
+            }
             if (item == moveUp)
                 return selected.Length > 0 && selected[0] > 0;
             if (item == moveDown)
@@ -126,11 +139,14 @@ namespace TwinPlay
 
         private void UpdateEpisodeMenu()
         {
+            var selected = SelectedIndices();
+            UpdatePlaylistActions();
             if (!episodeMenu.IsOpen)
                 return;
-            var selected = SelectedIndices();
             switchEpisode.Header = inRoom ? "全房切集" : "切换分集";
             foreach (MenuItem item in episodeMenu.Items)
+                item.IsEnabled = CanExecuteEpisodeCommand(item, selected);
+            foreach (MenuItem item in replaceEpisode.Items)
                 item.IsEnabled = CanExecuteEpisodeCommand(item, selected);
         }
 
@@ -248,6 +264,8 @@ namespace TwinPlay
                 gesture.Moved = true;
                 if (gesture.Button == MouseButton.Left)
                 {
+                    if (InCinema && (!canControl || Cinema.Length < 2))
+                        return;
                     // A drag that starts on a previously unselected row always moves that row alone.
                     SelectIndices(gesture.InitialSelection.Contains(gesture.Index) ?
                         gesture.InitialSelection : new[] { gesture.Index });
@@ -258,7 +276,7 @@ namespace TwinPlay
 
             if (gesture.Button == MouseButton.Right)
                 UpdateSelectionBox(point);
-            else
+            else if (gesture.Button == MouseButton.Left && (!InCinema || canControl && Cinema.Length >= 2))
             {
                 PositionDragGhost(point);
                 UpdateInsertionMarker(point);
@@ -275,7 +293,8 @@ namespace TwinPlay
             for (int layer = indices.Length - 1; layer >= 0; layer--)
             {
                 var source = SourceAt(indices[layer] + 1);
-                var title = source == null ? "空位" : source.Title ?? (source.IsWeb ? source.WebIdentity : source.Label);
+                var title = source == null ? ((EpisodeRow)list.Items[indices[layer]]).FileName :
+                    source.Title ?? (source.IsWeb ? source.WebIdentity : source.Label);
                 var card = new Border
                 {
                     Width = width, Height = height, CornerRadius = new CornerRadius(5),

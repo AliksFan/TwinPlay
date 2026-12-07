@@ -262,7 +262,7 @@ namespace TwinPlay
             return visual != null && (visual == surface || surface.IsAncestorOf(visual));
         }
 
-        public bool HandleKey(KeyEventArgs args, bool playerFocused)
+        public bool HandleComposerKey(KeyEventArgs args)
         {
             if (RoomVisit == Guid.Empty || Keyboard.Modifiers != ModifierKeys.None)
                 return false;
@@ -279,18 +279,10 @@ namespace TwinPlay
                     HideComposer();
                 return true;
             }
-            if (args.Key != Key.Enter)
+            if (args.Key != Key.Enter || !input.IsKeyboardFocused)
                 return false;
-            if (input.IsKeyboardFocused)
-            {
-                if (!args.IsRepeat && !imeComposing && PlaybackState.Now - imeCommittedAt >= .065)
-                    Submit();
-                return true;
-            }
-            if (!playerFocused)
-                return false;
-            if (!args.IsRepeat)
-                OpenComposer();
+            if (!args.IsRepeat && !imeComposing && PlaybackState.Now - imeCommittedAt >= .065)
+                Submit();
             return true;
         }
 

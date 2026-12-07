@@ -5,7 +5,6 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Threading;
 
 namespace TwinPlay
 {
@@ -68,8 +67,7 @@ namespace TwinPlay
                 return;
             var browser = web;
             if (options.Any(option => option.Login))
-                AddMenuItem(menu, "登录 B 站…", () => mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background,
-                    new Action(() => { if (web == browser) LoginBilibili(reopenSubmission: true); })));
+                AddMenuItem(menu, "高画质需要登录 B 站，请查看右上角账号管理。", null);
             foreach (var option in options.OrderBy(option => option.Id == 0))
             {
                 var label = string.IsNullOrEmpty(option.Badge) ? option.Label : option.Label + "   ·   " + option.Badge;

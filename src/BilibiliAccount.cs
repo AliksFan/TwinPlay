@@ -3,9 +3,7 @@ using System.Globalization;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -14,29 +12,25 @@ namespace TwinPlay
 {
     internal sealed class BilibiliAccount
     {
-        private const string SignedOutLabel = "登录 B 站";
-        private static BilibiliAccount current;
-        private readonly Window owner;
         private readonly BilibiliAccountProbe probe;
         private readonly Func<Action> capturePlayerRefresh;
         private readonly DispatcherTimer timer;
-        private event Action Changed;
-        private Window activeEntryWindow;
-        private BilibiliAccountStatus status;
-        private BilibiliAccountStatus confirmedStatus;
+        public event Action Changed;
+        public PlatformAccountStatus Status { get; private set; }
+        private PlatformAccountStatus confirmedStatus;
         private DateTimeOffset nextRefresh;
         private DateTimeOffset identityExpires;
         private bool refreshing;
         private bool queued;
         private bool stopped;
 
-        private BilibiliAccount(Window owner, Func<Action> capturePlayerRefresh)
+        public BilibiliAccount(Window owner, Func<Action> capturePlayerRefresh)
         {
-            this.owner = owner;
             this.capturePlayerRefresh = capturePlayerRefresh;
             probe = new BilibiliAccountProbe((Panel)owner.Content);
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
-            timer.Tick += delegate { if (activeEntryWindow != null && activeEntryWindow.IsActive) Refresh(false); };
+            timer.Tick += delegate { Refresh(false); };
+            owner.Activated += delegate { if (owner.IsLoaded) Refresh(false); };
             owner.Loaded += delegate { timer.Start(); Refresh(false); };
             owner.Closed += delegate
             {
@@ -44,134 +38,22 @@ namespace TwinPlay
                 timer.Stop();
                 BilibiliLoginWindow.AccountPageClosed -= OnAccountPageClosed;
                 probe.Dispose();
-                if (current == this)
-                    current = null;
             };
             BilibiliLoginWindow.AccountPageClosed += OnAccountPageClosed;
         }
 
-        public static void Initialize(Window owner, Button button, TextBlock value, Action<bool> openOfficial,
-            Func<Action> capturePlayerRefresh, Action<BilibiliAccountStatus, Action, bool> showIdentity)
-        {
-            current = new BilibiliAccount(owner, capturePlayerRefresh);
-            Attach(owner, button, openOfficial, value, showIdentity);
-        }
-
-        public static void Attach(Window window, Button button, Action<bool> openOfficial,
-            TextBlock value = null, Action<BilibiliAccountStatus, Action, bool> showIdentity = null)
-        {
-            var account = current;
-            Action manage = () => openOfficial(true);
-            Action update = delegate
-            {
-                account.UpdateButton(button, value);
-                if (showIdentity != null)
-                    showIdentity(account.SignedInIdentity, manage, false);
-            };
-            account.Changed += update;
-            window.Closed += delegate
-            {
-                account.Changed -= update;
-                if (account.activeEntryWindow == window)
-                    account.activeEntryWindow = account.owner;
-            };
-            window.Activated += delegate
-            {
-                account.activeEntryWindow = window;
-                account.Refresh(false);
-            };
-            button.IsVisibleChanged += delegate
-            {
-                if (button.IsVisible)
-                    account.Refresh(false);
-                else if (button.ContextMenu != null)
-                    button.ContextMenu.IsOpen = false;
-            };
-            button.Click += delegate
-            {
-                var identity = account.SignedInIdentity;
-                if (showIdentity == null || identity == null)
-                    account.OpenEntry(button, openOfficial);
-                else
-                {
-                    showIdentity(identity, manage, true);
-                    account.Refresh(false);
-                }
-            };
-            update();
-        }
-
-        private BilibiliAccountStatus SignedInIdentity
-        {
-            get { return status != null && status.Outcome == "signed-in" ? status : null; }
-        }
-
-        private void UpdateButton(Button button, TextBlock value)
-        {
-            var identity = SignedInIdentity;
-            if (value != null)
-                value.Text = identity == null ? SignedOutLabel : identity.Nickname;
-            else
-                button.Content = identity == null ? (object)SignedOutLabel : new TextBlock
-                {
-                    Text = identity.Nickname, MaxWidth = 158, TextTrimming = TextTrimming.CharacterEllipsis
-                };
-            AutomationProperties.SetName(button, identity == null ? SignedOutLabel : identity.Nickname);
-            button.ToolTip = identity != null ? "查看 B 站账号 UID" :
-                status == null ? "正在确认 B 站登录状态，也可打开官方登录页面" :
-                status.Outcome == "unavailable" ? "暂时无法确认 B 站登录状态" : null;
-            if (button.ContextMenu != null && button.ContextMenu.IsOpen)
-            {
-                if (identity == null)
-                    button.ContextMenu.IsOpen = false;
-                else
-                    UpdateUid((MenuItem)button.ContextMenu.Items[0], identity.Uid);
-            }
-        }
-
-        private static void UpdateUid(MenuItem item, string uid)
-        {
-            var label = "UID " + uid;
-            ((TextBlock)item.Header).Text = label;
-            AutomationProperties.SetName(item, label);
-        }
-
-        private void OpenEntry(Button button, Action<bool> openOfficial)
-        {
-            if (status == null || status.Outcome != "signed-in")
-            {
-                openOfficial(false);
-                return;
-            }
-
-            var menu = new ContextMenu
-            {
-                PlacementTarget = button, Placement = PlacementMode.Top,
-                Background = owner.Background, Foreground = owner.Foreground
-            };
-            var uid = new MenuItem { Header = new TextBlock { Foreground = owner.Foreground }, IsEnabled = false };
-            UpdateUid(uid, status.Uid);
-            AutomationProperties.SetAutomationId(uid, "BilibiliAccountUid");
-            var manage = new MenuItem { Header = "前往 B 站切换账号或退出" };
-            AutomationProperties.SetAutomationId(manage, "ManageBilibiliAccount");
-            manage.Click += delegate
-            {
-                button.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => openOfficial(true)));
-            };
-            menu.Items.Add(uid);
-            menu.Items.Add(manage);
-            menu.Closed += delegate { if (button.ContextMenu == menu) button.ContextMenu = null; };
-            button.ContextMenu = menu;
-            menu.IsOpen = true;
-            Refresh(false);
-        }
-
         private void OnAccountPageClosed() { Refresh(true); }
 
-        private async void Refresh(bool force)
+        public async void Refresh(bool force)
         {
-            if (stopped || !owner.IsLoaded || (!force && DateTimeOffset.UtcNow < nextRefresh))
+            if (stopped || (!force && DateTimeOffset.UtcNow < nextRefresh))
                 return;
+            if (force && Status != null)
+            {
+                Status = null;
+                if (Changed != null)
+                    Changed();
+            }
             if (refreshing)
             {
                 queued |= force;
@@ -192,7 +74,7 @@ namespace TwinPlay
                     RoomLog.Write("BILI_ACCOUNT_REFRESH " + observed.Outcome);
                 if (observed.Outcome == "signed-in")
                     identityExpires = DateTimeOffset.UtcNow.AddSeconds(90);
-                if (observed.Outcome == "unavailable" && status != null && status.Outcome == "signed-in" &&
+                if (observed.Outcome == "unavailable" && Status != null && Status.Outcome == "signed-in" &&
                     DateTimeOffset.UtcNow < identityExpires && !force)
                     continue;
                 if (observed.Outcome != "unavailable")
@@ -203,12 +85,12 @@ namespace TwinPlay
                     if (sessionChanged && refreshPlayer != null)
                         refreshPlayer();
                 }
-                if (status != null && status.Outcome == observed.Outcome && status.Nickname == observed.Nickname &&
-                    status.Uid == observed.Uid)
+                if (Status != null && Status.Outcome == observed.Outcome && Status.Nickname == observed.Nickname &&
+                    Status.Uid == observed.Uid)
                     continue;
-                if (status == null || status.Outcome != observed.Outcome)
+                if (Status == null || Status.Outcome != observed.Outcome)
                     RoomLog.Write("BILI_ACCOUNT_STATE " + observed.Outcome);
-                status = observed;
+                Status = observed;
                 if (Changed != null)
                     Changed();
             } while (!stopped && queued);
@@ -216,11 +98,15 @@ namespace TwinPlay
         }
     }
 
-    internal sealed class BilibiliAccountStatus
+    internal sealed class PlatformAccountStatus
     {
         public string Outcome { get; set; }
         public string Nickname { get; set; }
         public string Uid { get; set; }
+        public string Handle { get; set; }
+        public string Number { get; set; }
+        public string IdentityUrl { get; set; }
+        public bool SignedIn { get { return Outcome == "signed-in"; } }
     }
 
     internal sealed class BilibiliAccountProbe : IDisposable
@@ -251,7 +137,7 @@ namespace TwinPlay
             Panel.SetZIndex(surface, -1);
         }
 
-        public async Task<BilibiliAccountStatus> ReadAsync()
+        public async Task<PlatformAccountStatus> ReadAsync()
         {
             try
             {
@@ -265,7 +151,7 @@ namespace TwinPlay
                 }
                 var read = ReadFromViewAsync(view);
                 if (await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(12))) == read)
-                    return await read ?? new BilibiliAccountStatus { Outcome = "unavailable" };
+                    return await read ?? new PlatformAccountStatus { Outcome = "unavailable" };
             }
             catch (Exception)
             {
@@ -273,10 +159,10 @@ namespace TwinPlay
             }
 
             CloseView();
-            return new BilibiliAccountStatus { Outcome = "unavailable" };
+            return new PlatformAccountStatus { Outcome = "unavailable" };
         }
 
-        private async Task<BilibiliAccountStatus> ReadFromViewAsync(WebView2 requested)
+        private async Task<PlatformAccountStatus> ReadFromViewAsync(WebView2 requested)
         {
             if (requested.CoreWebView2 == null)
             {
@@ -284,7 +170,12 @@ namespace TwinPlay
                 if (requested != view || disposed)
                     return null;
                 try { await requested.EnsureCoreWebView2Async(environment); }
-                catch { BilibiliBrowser.DiscardEnvironment(environment); throw; }
+                catch
+                {
+                    if (requested == view && !disposed)
+                        BilibiliBrowser.DiscardEnvironment(environment);
+                    throw;
+                }
                 if (requested != view || disposed)
                     return null;
                 var settings = requested.CoreWebView2.Settings;
@@ -318,7 +209,7 @@ namespace TwinPlay
                 if (!await navigated.Task || requested != view || disposed)
                     return null;
                 var projected = await browser.ExecuteScriptAsync(ReadIdentity);
-                var status = new JavaScriptSerializer().Deserialize<BilibiliAccountStatus>(projected);
+                var status = new JavaScriptSerializer().Deserialize<PlatformAccountStatus>(projected);
                 if (status != null && status.Outcome == "signed-out")
                     return status;
                 ulong uid;

@@ -16,20 +16,24 @@ namespace TwinPlay
         ChatOpen = 31, ChatReady, ChatSubmit, ChatEntry,
         UpgradeHello, UpgradeReady, UpgradeCommit, UpgradeBarrier, UpgradeRejected,
         UpgradeVerify, UpgradeVerified, UpgradeActivate, UpgradeActivated, UpgradeAck, UpgradePromoted,
-        RoomRouteRoster, RelayAttemptsExhausted
+        RoomRouteRoster, RelayAttemptsExhausted, CinemaEdit, CinemaEdited, ShortPublish, ShortFailed, ShortEnded, ShortResult,
+        ShortReserve, ShortReservations, ShortUseReservation
     }
 
     internal static class Wire
     {
-        private const int Version = 10;
+        private const int Version = 13;
         // Old hosts echo the request as an ordinary clock sample.
         public const double UpgradeProbe = -48170322;
         public const double UpgradeCapability = -48170323;
         public const double RouteStatusProbe = -48170324;
         public const double RouteStatusCapability = -48170325;
+        public const double ShortReservationProbe = -48170326;
+        public const double ShortReservationCapability = -48170327;
         private const int MaxPayload = 4096;
-        // A BV entry occupies 16 bytes, including the length-prefixed 12-character ID.
-        private const int MaxPlaylistPayload = 16 * EpisodePlaylist.MaxSlots + 36;
+        // A Bangumi entry occupies 19 bytes, including the episode and season IDs.
+        private const int MaxPlaylistPayload = 19 * EpisodePlaylist.MaxSlots + 36;
+        private const int MaxPlaybackPayload = 27 * EpisodePlaylist.MaxSlots + 512;
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static byte[] Encode(Message message, Action<BinaryWriter> content = null)
@@ -55,7 +59,7 @@ namespace TwinPlay
             using (var input = new BinaryReader(stream, Utf8, true))
             {
                 int length = input.ReadInt32();
-                if (length < 1 || length > MaxPlaylistPayload)
+                if (length < 1 || length > MaxPlaybackPayload)
                     throw new InvalidDataException("Invalid packet length.");
                 byte message = input.ReadByte();
                 if (length > PayloadLimit((Message)message))
@@ -75,6 +79,8 @@ namespace TwinPlay
 
         private static int PayloadLimit(Message message)
         {
+            if (message == Message.PlaybackState || message == Message.CinemaEdit)
+                return MaxPlaybackPayload;
             return message == Message.EpisodePlaylist || message == Message.PlaylistReply || message == Message.JoinedPlaylist
                 ? MaxPlaylistPayload : MaxPayload;
         }
@@ -326,7 +332,7 @@ namespace TwinPlay
             return value;
         }
 
-        public static byte[] Playback(PlaybackState state)
+        public static byte[] Playback(PlaybackState state, bool includeViewing = true)
         {
             return Encode(Message.PlaybackState, output =>
             {
@@ -343,6 +349,8 @@ namespace TwinPlay
                 output.Write(state.SkipIntroSeconds);
                 output.Write((ushort)state.PreviousSlot);
                 output.Write((ushort)state.NextSlot);
+                if (includeViewing && state.Viewing != null)
+                    state.Viewing.Write(output);
             });
         }
 
@@ -357,6 +365,8 @@ namespace TwinPlay
                 !PlaybackState.IsValidRate(state.Rate) || !PlaybackState.IsValidSkipIntroSeconds(state.SkipIntroSeconds) ||
                 state.EpisodeRun > state.Timeline || state.Timeline > state.Revision)
                 throw new InvalidDataException("Invalid playback state.");
+            if (input.BaseStream.Position < input.BaseStream.Length)
+                state = state.WithViewing(RoomViewingState.Read(input, state));
             RequireEnd(input);
             return state;
         }

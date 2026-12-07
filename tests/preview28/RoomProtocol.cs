@@ -183,6 +183,17 @@ namespace TwinPlay
                 Check(kind == Message.JoinedPlaylist && snapshot.Length == EpisodePlaylist.MaxSlots &&
                     snapshot.At(EpisodePlaylist.MaxSlots).Bvid == Bvid, "admission carries a full 4096-slot public table");
             }
+            var cinema = new Room(HostId, "Host", full, settings: new RoomSettings(RoomMode.Cinema));
+            var cinemaPacket = Wire.Playback(cinema.Playback);
+            using (var input = Wire.Read(new MemoryStream(cinemaPacket, false)))
+            {
+                Check((Message)input.ReadByte() == Message.PlaybackState, "full cinema uses the playback snapshot");
+                var snapshot = Wire.ReadPlayback(input).Viewing;
+                Check(snapshot.Cinema.Length == EpisodePlaylist.MaxSlots &&
+                    snapshot.Cinema.At(EpisodePlaylist.MaxSlots).Source.Bvid == Bvid &&
+                    snapshot.Cinema.At(EpisodePlaylist.MaxSlots).Id != snapshot.CurrentCinemaEntryId,
+                    "full 4096-entry cinema survives the wire payload bound with distinct duplicate-work IDs");
+            }
         }
 
         private static void RunGuest(IPAddress address, byte[][] packets, int expectedJoins, int expectedUpdates, string resultText)
@@ -213,7 +224,8 @@ namespace TwinPlay
                         Network.Configure(socket);
                         var stream = socket.GetStream();
                         using (var input = Wire.Read(stream))
-                            Check((Message)input.ReadByte() == Message.Hello && input.ReadInt32() == 10, "real guest declares protocol 10");
+                            Check((Message)input.ReadByte() == Message.Hello && Wire.IsCompatible(input),
+                                "real guest declares the current room protocol");
                         foreach (var packet in packets)
                             stream.Write(packet, 0, packet.Length);
                         socket.Client.Shutdown(SocketShutdown.Send);
@@ -232,7 +244,7 @@ namespace TwinPlay
             private readonly Guid id;
             public readonly NetworkStream Stream;
 
-            public Peer(IPAddress address, Guid id, int version = 10)
+            public Peer(IPAddress address, Guid id, int? version = null)
             {
                 this.id = id;
                 socket.Client.Bind(new IPEndPoint(address, 0));
@@ -240,7 +252,8 @@ namespace TwinPlay
                 socket.Connect(address, Network.Port);
                 Stream = socket.GetStream();
                 var hello = Wire.Hello(id, "Protocol fixture");
-                Buffer.BlockCopy(BitConverter.GetBytes(version), 0, hello, 5, sizeof(int));
+                if (version.HasValue)
+                    Buffer.BlockCopy(BitConverter.GetBytes(version.Value), 0, hello, 5, sizeof(int));
                 Send(hello);
             }
 

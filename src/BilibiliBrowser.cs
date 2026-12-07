@@ -25,6 +25,7 @@ namespace TwinPlay
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
         private readonly bool alignmentOnly;
         private readonly bool watchInput;
+        private readonly bool shortVideo;
         private readonly IWebView2 control;
         private CoreWebView2 core;
         private Task initialization;
@@ -40,12 +41,15 @@ namespace TwinPlay
         public bool NavigationFailed { get; private set; }
         public bool Settings { get; private set; }
         public string RuntimeVersion { get; private set; }
+        public ulong NavigationStamp { get { return !disposed && !navigating && Error == null ? currentNavigation.GetValueOrDefault() : 0; } }
         public event Action<string> MediaInput;
+        public event Action<int> ShortcutInput;
 
-        public BilibiliBrowser(bool alignmentOnly = false, bool watchInput = false)
+        public BilibiliBrowser(bool alignmentOnly = false, bool watchInput = false, bool shortVideo = false)
         {
             this.alignmentOnly = alignmentOnly;
             this.watchInput = watchInput;
+            this.shortVideo = shortVideo;
             // The capture-backed presenter can lose part of the visible frame under desktop composition.
             // The alignment browser still needs a WPF visual so it can decode without appearing in the room.
             control = alignmentOnly ? (IWebView2)new WebView2CompositionControl() : new WebView2();
@@ -242,17 +246,22 @@ namespace TwinPlay
             if (disposed || navigating || Settings || source == null || !source.MatchesUrl(args.Source))
                 return;
             var message = args.WebMessageAsJson;
+            const string keyPrefix = "\"shortcut:";
+            if (message.StartsWith(keyPrefix, StringComparison.Ordinal) && message.EndsWith("\"", StringComparison.Ordinal))
+            {
+                int virtualKey;
+                if (int.TryParse(message.Substring(keyPrefix.Length, message.Length - keyPrefix.Length - 1),
+                    NumberStyles.None, CultureInfo.InvariantCulture, out virtualKey) && virtualKey > 0 && virtualKey < 255 && ShortcutInput != null)
+                    ShortcutInput(virtualKey);
+                return;
+            }
             switch (message)
             {
-                case "\"openChat\"":
-                case "\"playbackToggle\"":
-                case "\"seekBack\"":
-                case "\"seekForward\"":
-                case "\"skipIntro\"":
                 case "\"fullscreenToggle\"":
                 case "\"fullscreenExit\"":
                 case "\"pointerMove\"":
                 case "\"videoClick\"":
+                case "\"closeWorkSocial\"":
                     if (MediaInput != null)
                         MediaInput(message.Substring(1, message.Length - 2));
                     break;
@@ -269,7 +278,8 @@ namespace TwinPlay
 
         public async Task<BilibiliSample> StepAsync(double position, bool play, long serial, bool includeParts,
             double rate = 1, double volume = 1, bool muted = false, string subtitle = "", bool hold = false,
-            bool danmakuOptions = false, int? quality = null, long qualityRequest = 0)
+            bool danmakuOptions = false, int? quality = null, long qualityRequest = 0, bool warm = false,
+            bool measurePresentation = true)
         {
             if (alignmentOnly || disposed || navigating || core == null || Error != null)
                 return null;
@@ -282,8 +292,8 @@ namespace TwinPlay
             {
                 bvid = requested.Bvid, part = requested.Part, cid = CommandId(requested.Cid),
                 episodeId = CommandId(requested.EpisodeId), seasonId = CommandId(requested.SeasonId),
-                position, play, serial, pages = includeParts, settings = Settings, roomWatch = watchInput,
-                rate, volume, muted, subtitle, hold, danmakuOptions, quality, qualityRequest
+                position, play, serial, pages = includeParts, settings = Settings, roomWatch = watchInput, shortVideo,
+                rate, volume, muted, subtitle, hold, danmakuOptions, quality, qualityRequest, warm, measurePresentation
             });
             try
             {
@@ -310,6 +320,50 @@ namespace TwinPlay
         private static string CommandId(long id)
         {
             return id > 0 ? id.ToString(CultureInfo.InvariantCulture) : null;
+        }
+
+        public async Task<WorkSocialState> SocialAsync(string action, double right, string workKey)
+        {
+            if (disposed || alignmentOnly || navigating || core == null || Error != null ||
+                source == null || !source.MatchesUrl(core.Source))
+                return null;
+            var requested = source;
+            var revision = generation;
+            var navigation = currentNavigation;
+            try
+            {
+                var result = await BilibiliInteractions.SocialAsync(core, requested, action, right, workKey);
+                return !disposed && !navigating && revision == generation && navigation == currentNavigation &&
+                    requested.MatchesUrl(core.Source) ? result : null;
+            }
+            catch (Exception error)
+            {
+                if (!(error is COMException || error is InvalidOperationException || error is ArgumentException))
+                    throw;
+                return null;
+            }
+        }
+
+        public async Task<BilibiliInteractions> ReadInteractionsAsync()
+        {
+            if (disposed || alignmentOnly || navigating || core == null || Error != null ||
+                source == null || !source.MatchesUrl(core.Source))
+                return null;
+            var requested = source;
+            var revision = generation;
+            var navigation = currentNavigation;
+            try
+            {
+                var result = await BilibiliInteractions.ReadAsync(core, requested);
+                return !disposed && !navigating && revision == generation && navigation == currentNavigation &&
+                    requested.MatchesUrl(core.Source) ? result : null;
+            }
+            catch (Exception error)
+            {
+                if (!(error is COMException || error is InvalidOperationException || error is ArgumentException))
+                    throw;
+                return null;
+            }
         }
 
         public async Task<bool> EditDanmakuAsync(string id, object value)
@@ -460,6 +514,8 @@ namespace TwinPlay
         public bool Ended { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
+        public int Frames { get; set; }
+        public int Presented { get; set; }
         public BilibiliPart[] Parts { get; set; }
         public double Rate { get; set; }
         public bool SubtitleAvailable { get; set; }

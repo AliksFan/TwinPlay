@@ -12,8 +12,8 @@
       <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
     <DockPanel Margin="0,0,0,8">
-      <Button x:Name="PickerBilibiliLogin" DockPanel.Dock="Right" Content="登录 B 站"
-              AutomationProperties.AutomationId="PickerBilibiliLogin" />
+      <TextBlock DockPanel.Dock="Right" Text="需要登录时，请先在主窗口的账号管理中操作。"
+                 Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#AFBAC4" />
       <Label Target="{Binding ElementName=VideoUrl}" Foreground="#F1F4F7" Padding="0"
              VerticalAlignment="Center" Content="B 站投稿或番剧链接" />
     </DockPanel>

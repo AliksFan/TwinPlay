@@ -13,13 +13,15 @@ namespace TwinPlay
         public readonly string Bvid;
         public readonly int Part;
         public readonly long EpisodeId;
+        public readonly long SeasonId;
 
-        private EpisodeReference(EpisodeKind kind, string bvid, int part, long episodeId)
+        private EpisodeReference(EpisodeKind kind, string bvid, int part, long episodeId, long seasonId = 0)
         {
             Kind = kind;
             Bvid = bvid;
             Part = part;
             EpisodeId = episodeId;
+            SeasonId = seasonId;
         }
 
         public bool IsShareable { get { return Kind == EpisodeKind.Bilibili || Kind == EpisodeKind.Bangumi; } }
@@ -38,14 +40,22 @@ namespace TwinPlay
             }
         }
 
-        public static EpisodeReference FromSource(EpisodeSource source)
+        public static EpisodeReference FromSource(EpisodeSource source) { return FromSource(source, false); }
+
+        public static EpisodeReference FromCinemaSource(EpisodeSource source) { return FromSource(source, true); }
+
+        private static EpisodeReference FromSource(EpisodeSource source, bool keepLocalPlaceholder)
         {
-            if (source == null || !source.IsAvailable)
+            if (source == null || !source.IsAvailable && !keepLocalPlaceholder)
                 return default(EpisodeReference);
             if (!source.IsWeb)
                 return new EpisodeReference(EpisodeKind.Local, null, 0, 0);
+            if (source.Part < 1 || source.Part > EpisodePlaylist.MaxSlots)
+                return default(EpisodeReference);
             if (source.IsBangumi)
-                return new EpisodeReference(EpisodeKind.Bangumi, null, source.Part, source.EpisodeId);
+                return source.EpisodeId > 0
+                    ? new EpisodeReference(EpisodeKind.Bangumi, null, source.Part, source.EpisodeId, source.SeasonId)
+                    : default(EpisodeReference);
             return new EpisodeReference(EpisodeKind.Bilibili, source.Bvid, source.Part, 0);
         }
 
@@ -54,7 +64,7 @@ namespace TwinPlay
             if (Kind == EpisodeKind.Bilibili)
                 return new EpisodeSource(Bvid, Part, 0, null);
             if (Kind == EpisodeKind.Bangumi)
-                return new EpisodeSource(EpisodeId, 0, part: Part);
+                return new EpisodeSource(EpisodeId, SeasonId, part: Part);
             return null;
         }
 
@@ -66,7 +76,10 @@ namespace TwinPlay
             if (Kind == EpisodeKind.Bilibili)
                 output.Write(Bvid);
             else if (Kind == EpisodeKind.Bangumi)
+            {
                 output.Write(EpisodeId);
+                output.Write(SeasonId);
+            }
         }
 
         public static EpisodeReference Read(BinaryReader input)
@@ -86,10 +99,11 @@ namespace TwinPlay
                     throw new InvalidDataException("Invalid Bilibili video ID.");
                 return new EpisodeReference(kind, bvid, part, 0);
             }
-            long episodeId = input.ReadInt64();
-            if (episodeId <= 0)
+            long episodeId = Wire.ReadSequence(input);
+            long seasonId = Wire.ReadSequence(input);
+            if (episodeId == 0)
                 throw new InvalidDataException("Invalid Bangumi episode ID.");
-            return new EpisodeReference(kind, null, part, episodeId);
+            return new EpisodeReference(kind, null, part, episodeId, seasonId);
         }
     }
 
@@ -110,6 +124,11 @@ namespace TwinPlay
         public static EpisodePlaylist FromSources(IEnumerable<EpisodeSource> sources)
         {
             return new EpisodePlaylist(sources.Select(EpisodeReference.FromSource).ToArray());
+        }
+
+        public static EpisodePlaylist FromCinemaSources(IEnumerable<EpisodeSource> sources)
+        {
+            return new EpisodePlaylist(sources.Select(EpisodeReference.FromCinemaSource).ToArray());
         }
 
         public EpisodeReference At(int slot)

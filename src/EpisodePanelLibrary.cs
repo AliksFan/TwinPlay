@@ -16,17 +16,43 @@ namespace TwinPlay
     internal sealed partial class EpisodePanel
     {
         private const string PlaylistFilter = "TwinPlay 分集表 (*.twinplaylist)|*.twinplaylist";
+        private readonly EpisodeLibrary cinemaLibrary = new EpisodeLibrary(true);
+        private EpisodeLibrary ActiveLibrary { get { return InCinema ? cinemaLibrary : library; } }
+
+        private void UpdatePlaylistActions()
+        {
+            bool mayEdit = !InCinema || canControl;
+            int length = InCinema ? Cinema.Length : sources.Count;
+            Find<Button>("OpenBilibili").IsEnabled = mayEdit && (!InCinema || length < EpisodePlaylist.MaxSlots);
+            Find<Button>("ImportFiles").IsEnabled = mayEdit;
+            Find<Button>("OpenPlaylist").IsEnabled = mayEdit;
+            Find<Button>("PlaylistHistory").IsEnabled = mayEdit;
+            Find<Button>("ClearPlaylist").IsEnabled = mayEdit && length > 0;
+            Find<Button>("OrderPlaylist").IsEnabled = mayEdit && length > 0;
+        }
+
         private void AttachPlaylistActions()
         {
             Find<Button>("ClearPlaylist").Click += delegate
             {
-                if (sources.Count > 0 && ReplacePlaylist(new EpisodeSource[0], archive: true))
+                if (InCinema)
+                {
+                    if (Cinema.Length > 0)
+                        ReplaceCinemaPlaylist(new EpisodeSource[0], archive: true, notice: "已清空。可从历史恢复。");
+                }
+                else if (sources.Count > 0 && ReplacePlaylist(new EpisodeSource[0], archive: true))
                     SetEpisodeNotice("已清空。可从历史恢复。");
             };
             Find<Button>("OpenPlaylist").Click += delegate { OpenPlaylistFile(); };
             Find<Button>("SavePlaylist").Click += delegate { SavePlaylistFile(); };
             Find<Button>("OrderPlaylist").Click += delegate
             {
+                if (InCinema)
+                {
+                    if (canControl && Cinema.Length > 0)
+                        OrderCinema();
+                    return;
+                }
                 if (sources.Count == 0)
                     return;
                 List<EpisodeSource> ordered;
@@ -42,7 +68,10 @@ namespace TwinPlay
 
         private void OpenPlaylistFile()
         {
+            if (InCinema && !canControl)
+                return;
             int room = roomGeneration;
+            var table = InCinema ? Cinema : null;
             var dialog = new OpenFileDialog
             {
                 Title = "打开分集表", Filter = PlaylistFilter, DefaultExt = ".twinplaylist", CheckFileExists = true
@@ -50,9 +79,14 @@ namespace TwinPlay
             if (dialog.ShowDialog(window) != true || room != roomGeneration)
                 return;
             EpisodeSource[] opened = null;
-            if (TryLibraryOperation("无法打开分集表。请检查文件格式。", () => opened = library.OpenFile(dialog.FileName)) &&
-                ReplacePlaylist(opened, archive: true))
-                SetEpisodeNotice("已打开 " + opened.Length + " 格。");
+            if (table != null && !CheckCinemaTable(table) ||
+                !TryLibraryOperation("无法打开分集表。请检查文件格式。", () => opened = ActiveLibrary.OpenFile(dialog.FileName)))
+                return;
+            string notice = "已打开 " + opened.Length + " 格。";
+            if (table != null)
+                ReplaceCinemaPlaylist(opened, archive: true, notice: notice);
+            else if (ReplacePlaylist(opened, archive: true))
+                SetEpisodeNotice(notice);
         }
 
         private void SavePlaylistFile()
@@ -65,14 +99,19 @@ namespace TwinPlay
             };
             if (dialog.ShowDialog(window) != true || room != roomGeneration)
                 return;
-            var snapshot = EpisodeLibrary.Snapshot.Capture(sources);
-            if (TryLibraryOperation("无法另存分集表。", () => library.SaveFile(dialog.FileName, snapshot)) &&
-                TryLibraryOperation("文件已另存，但无法更新历史。", () => library.Save(null, snapshot)))
+            var snapshot = EpisodeLibrary.Snapshot.Capture(InCinema ? CaptureCinemaSources() : sources.ToArray());
+            var activeLibrary = ActiveLibrary;
+            if (TryLibraryOperation("无法另存分集表。", () => activeLibrary.SaveFile(dialog.FileName, snapshot)) &&
+                TryLibraryOperation("文件已另存，但无法更新历史。", () => activeLibrary.Save(null, snapshot)))
                 SetEpisodeNotice("已另存 " + snapshot.Slots.Length + " 格。");
         }
 
         private void ShowPlaylistHistory(Button button)
         {
+            if (InCinema && !canControl)
+                return;
+            int room = roomGeneration;
+            var table = InCinema ? Cinema : null;
             var pane = Find<Grid>("EpisodePane");
             var menu = new ContextMenu
             {
@@ -85,7 +124,7 @@ namespace TwinPlay
             if (!TryLibraryOperation("无法读取分集表历史。", () =>
             {
                 int index = 0;
-                foreach (var snapshot in library.LoadHistory())
+                foreach (var snapshot in ActiveLibrary.LoadHistory())
                 {
                     var label = snapshot.SavedUtc.ToLocalTime().ToString("MM-dd HH:mm:ss") +
                         " · " + snapshot.Slots.Length + " 格";
@@ -108,8 +147,17 @@ namespace TwinPlay
                     AutomationProperties.SetName(item, preview.Length > 0 ? label + " · " + preview : label);
                     item.Click += delegate
                     {
-                        if (ReplacePlaylist(snapshot.ToSources(), archive: false))
-                            SetEpisodeNotice("已恢复 " + snapshot.Slots.Length + " 格。");
+                        if (room != roomGeneration)
+                            return;
+                        var restored = snapshot.ToSources();
+                        string notice = "已恢复 " + restored.Length + " 格。";
+                        if (table != null)
+                        {
+                            if (CheckCinemaTable(table))
+                                ReplaceCinemaPlaylist(restored, archive: true, notice: notice);
+                        }
+                        else if (ReplacePlaylist(restored, archive: false))
+                            SetEpisodeNotice(notice);
                     };
                     menu.Items.Add(item);
                 }

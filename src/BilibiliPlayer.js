@@ -6,6 +6,7 @@
 
     let settings = false;
     let roomWatch = false;
+    let shortVideo = false;
     const style = document.createElement('style');
     style.textContent = [
         'html[data-twinplay-watch], html[data-twinplay-watch] body {overflow:hidden!important;background:#08090a!important}',
@@ -15,6 +16,7 @@
         'html[data-twinplay-watch] #bilibili-player video {width:100%!important;height:100%!important;object-fit:contain!important}',
         'html[data-twinplay-room-watch] #bilibili-player {overflow:hidden!important}',
         'html[data-twinplay-room-watch] #bilibili-player video {position:absolute!important;inset:0!important;margin:0!important;max-width:none!important;max-height:none!important;object-fit:cover!important;object-position:center!important}',
+        'html[data-twinplay-short] #bilibili-player video[data-twinplay-portrait] {object-fit:contain!important}',
         'html[data-twinplay-watch] #bilibili-player :is(.bpx-player-control-wrap,.bpx-player-sending-area,.bpx-player-top-wrap,.bpx-player-ending-wrap,.bpx-player-context-area,.bpx-player-state-play,.bpx-player-toast-auto,.bpx-player-dialog-area) {display:none!important}',
         'html[data-twinplay-watch][data-twinplay-danmaku-measure] #bilibili-player :is(.bpx-player-sending-area,.bpx-player-dm-setting-wrap) {display:block!important;visibility:hidden!important}',
         'html[data-twinplay-danmaku-advanced] #bilibili-player .bpx-player-dm-setting-wrap {display:block!important}'
@@ -24,6 +26,7 @@
         if (!html) return;
         html.toggleAttribute('data-twinplay-watch', !settings);
         html.toggleAttribute('data-twinplay-room-watch', roomWatch && !settings);
+        html.toggleAttribute('data-twinplay-short', shortVideo && !settings);
         if (!settings) html.removeAttribute('data-twinplay-danmaku-advanced');
         if (!style.isConnected) html.append(style);
     }
@@ -45,14 +48,18 @@
     }, true);
     for (const type of ['keydown', 'keyup', 'keypress', 'pointerdown', 'click', 'dblclick', 'contextmenu']) {
         window.addEventListener(type, event => {
-            if (settings || officialControlEvent) return;
-            if (!alignment && event.key === 'Tab') return;
-            if (!alignment && type === 'keydown' && !event.repeat && !event.isComposing && event.keyCode !== 229 &&
-                !event.target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])') &&
-                !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
-                const action = { ' ': 'playbackToggle', ArrowLeft: 'seekBack', ArrowRight: 'seekForward',
-                    Escape: 'fullscreenExit', Enter: 'openChat', o: 'skipIntro', O: 'skipIntro' }[event.key];
-                if (action) post(action);
+            if (settings || officialControlEvent || event.composedPath().some(node =>
+                node.hasAttribute?.('data-twinplay-social-panel') || node.hasAttribute?.('data-twinplay-social-opener'))) return;
+            if (!alignment && type.startsWith('key')) {
+                if (event.key === 'Tab' || event.isComposing || event.keyCode === 229 || event.key === 'Dead' ||
+                    event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+                    event.composedPath().some(target => target.isContentEditable || target.matches?.(
+                        'input,textarea,select,[role="textbox"],[role="combobox"],[role="listbox"],[role="option"],[role="menu"],[role="menuitem"]'))) return;
+                if (type === 'keydown' && !event.repeat && roomWatch && event.isTrusted) {
+                    if (event.key === 'Escape') post('fullscreenExit');
+                    // Chromium's Windows virtual key is also the input to WPF's KeyInterop.
+                    else if (event.keyCode > 0) post('shortcut:' + event.keyCode);
+                }
             }
             if (roomWatch && event.isTrusted && event.button === 0) {
                 if (type === 'click') {
@@ -545,14 +552,51 @@
         return true;
     }
 
+    Object.defineProperty(window, '__twinPlayInteractionIdentity', { value: command => {
+        const result = {};
+        return frameContext(command, result) ? { episodeId: result.episodeId } : null;
+    }});
+
+    let frameWatch;
+    function shortFrames(video, warm, result) {
+        const quality = video.getVideoPlaybackQuality();
+        result.frames = Math.max(video.webkitDecodedFrameCount || 0, quality.totalVideoFrames - quality.droppedVideoFrames);
+        if (warm) return;
+        if (frameWatch?.video !== video) {
+            const watch = frameWatch = { video, presented: 0 };
+            video.requestVideoFrameCallback?.((_, metadata) => { watch.presented = metadata.presentedFrames; });
+        }
+        result.presented = frameWatch.presented;
+    }
+
     Object.defineProperty(window, '__twinPlayStep', { value: command => {
         settings = command.settings;
         roomWatch = !!command.roomWatch;
+        shortVideo = !!command.shortVideo;
         layout();
         const result = {};
         const context = command.episodeId || command.seasonId ? bangumiPlayer(command, result) : submissionPlayer(command, result);
         if (!context) return result;
         const { player, root, video } = context;
+        if (command.warm) {
+            video.muted = true;
+            video.loop = false;
+            shortFrames(video, true, result);
+            result.duration = Number.isFinite(video.duration) ? video.duration : 0;
+            if (result.duration > 0 && video.videoWidth) {
+                if (!result.frames && video.paused) video.play().catch(() => {});
+                if (result.frames) {
+                    if (!video.paused) video.pause();
+                    if (!video.seeking && video.currentTime > 0.12) video.currentTime = 0;
+                }
+                result.width = video.videoWidth;
+                result.height = video.videoHeight;
+                result.position = video.currentTime;
+                result.paused = video.paused;
+                result.ready = result.frames > 0 && video.paused && !video.seeking && video.readyState >= 2 && video.currentTime <= 0.12;
+            }
+            return result;
+        }
         if (command.hold) {
             video.pause();
             result.paused = video.paused;
@@ -655,8 +699,10 @@
         result.position = video.currentTime;
         result.paused = video.paused;
         result.ended = endSerial === serial;
+        if (shortVideo) video.toggleAttribute('data-twinplay-portrait', video.videoHeight > video.videoWidth);
         result.width = video.videoWidth;
         result.height = video.videoHeight;
+        if (command.shortVideo) shortFrames(video, !command.measurePresentation, result);
         return result;
     } });
 

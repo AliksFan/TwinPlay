@@ -58,7 +58,7 @@ namespace TwinPlay
     }
 
     // Room membership is independent of connections and playback implementations.
-    internal sealed class Room
+    internal sealed partial class Room
     {
         public const int Capacity = 17;
         private readonly List<Member> members = new List<Member>();
@@ -68,12 +68,28 @@ namespace TwinPlay
         public readonly Guid HostId;
         public PlaybackState Playback { get; private set; }
 
-        public Room(Guid hostId, string hostName, EpisodePlaylist episodes, PlaybackState initial = null)
+        public Room(Guid hostId, string hostName, EpisodePlaylist episodes, PlaybackState initial = null,
+            RoomSettings settings = null)
+            : this(hostId, hostName, episodes, initial, settings, null)
+        {
+        }
+
+        public Room(Guid hostId, string hostName, EpisodePlaylist episodes, PlaybackState initial,
+            RoomSettings settings, EpisodePlaylist cinemaSeed)
         {
             HostId = hostId;
             members.Add(new Member(hostId, hostName, true, true));
             playlists.Add(hostId, episodes);
+            settings = settings ?? new RoomSettings();
+            defaultCanControl = settings.DefaultCanControl;
+            shortVideo = new ShortVideoState(settings.ShortEnd);
+            cinema = settings.Mode == RoomMode.Cinema
+                ? CinemaPlaylist.FromPlaylist(cinemaSeed ?? episodes, ref lastCinemaEntryId, 1)
+                : CinemaPlaylist.Empty;
+            mode = settings.Mode == RoomMode.Cinema ? RoomMode.Cinema : RoomMode.Free;
             Playback = WithAvailability(initial ?? new PlaybackState(0, false, 0, PlaybackState.Now, 1, 0, 0, false, 1));
+            if (!SetMode(settings.Mode))
+                RefreshViewing();
         }
 
         public EpisodePlaylist HostPlaylistForJoin() { return playlists[HostId].PublicOnly(); }
@@ -84,7 +100,7 @@ namespace TwinPlay
                 throw new InvalidDataException("Invalid guest identity.");
 
             var index = members.FindIndex(member => member.Id == id);
-            var guest = new Member(id, name, false, false);
+            var guest = new Member(id, name, false, index < 0 && defaultCanControl);
             if (index >= 0)
                 members[index] = guest;
             else if (members.Count >= Capacity)
@@ -100,14 +116,21 @@ namespace TwinPlay
             members.RemoveAll(member => !member.IsHost && member.Id == id);
             reconnecting.Remove(id);
             if (id != HostId && playlists.Remove(id))
+            {
                 Playback = WithAvailability(Playback, advanceRevision: true);
+                InvalidateShortLeader(id);
+            }
         }
 
         public void SetReconnecting(Guid id, bool waiting)
         {
             bool changed = waiting ? reconnecting.Add(id) : reconnecting.Remove(id);
             if (changed)
+            {
                 Playback = WithAvailability(Playback, advanceRevision: true);
+                if (waiting)
+                    InvalidateShortLeader(id);
+            }
         }
 
         public Member[] Snapshot()
@@ -118,7 +141,8 @@ namespace TwinPlay
                 var member = members[i];
                 var playlist = playlists[member.Id];
                 result[i] = new Member(member.Id, member.Name, member.IsHost, member.CanControlPlayback,
-                    playlist.At(Playback.Slot), playlist.CanShare, reconnecting.Contains(member.Id));
+                    mode == RoomMode.Free ? playlist.At(Playback.Slot) : default(EpisodeReference),
+                    playlist.CanShare, reconnecting.Contains(member.Id));
             }
             return result;
         }
@@ -129,6 +153,8 @@ namespace TwinPlay
             if (index < 0 || members[index].CanControlPlayback == allowed)
                 return false;
             members[index] = new Member(id, members[index].Name, false, allowed);
+            if (!allowed)
+                InvalidateShortLeader(id);
             return true;
         }
 
@@ -153,6 +179,11 @@ namespace TwinPlay
 
         private PlaybackState WithAvailability(PlaybackState state, bool advanceRevision = false)
         {
+            if (mode == RoomMode.Cinema)
+                return state.WithAvailability(Math.Max(state.Slot, cinema.Length), cinema.FindNext(state.Slot, -1),
+                    cinema.FindNext(state.Slot, 1), advanceRevision);
+            if (mode == RoomMode.ShortVideo)
+                return state;
             int lastSlot = state.Slot;
             var available = new List<EpisodePlaylist>();
             foreach (var entry in playlists)
@@ -177,12 +208,18 @@ namespace TwinPlay
 
         public bool ApplyPlayback(Guid id, PlaybackAction action, double value, long episodeRun)
         {
-            if (reconnecting.Contains(id) || !members.Exists(member => member.Id == id && member.CanControlPlayback))
+            if (!CanControl(id))
                 return false;
 
             var current = Playback;
-            if (action != PlaybackAction.SetAutoAdvance && action != PlaybackAction.SetRate &&
-                action != PlaybackAction.SetSkipIntroSeconds && episodeRun != current.EpisodeRun)
+            bool globalSetting = action == PlaybackAction.SetAutoAdvance || action == PlaybackAction.SetRate ||
+                action == PlaybackAction.SetSkipIntroSeconds;
+            if (episodeRun != current.EpisodeRun &&
+                (mode != RoomMode.Free || !globalSetting || episodeRun < modeStartedEpisodeRun))
+                return false;
+            if (mode == RoomMode.ShortVideo && (shortVideo.Work == null || shortVideo.EndStatus != ShortEndStatus.Idle ||
+                action == PlaybackAction.SetAutoAdvance || action == PlaybackAction.SetSkipIntroSeconds ||
+                action == PlaybackAction.SkipIntro))
                 return false;
             var now = PlaybackState.Now;
             bool playing = current.Playing;
@@ -194,7 +231,7 @@ namespace TwinPlay
             switch (action)
             {
                 case PlaybackAction.Play:
-                    if (playing)
+                    if (playing || cinemaFinished)
                         return false;
                     playing = true;
                     break;
@@ -210,7 +247,8 @@ namespace TwinPlay
                     timeline++;
                     break;
                 case PlaybackAction.SwitchEpisode:
-                    if (!(value >= 1 && value <= current.LastSlot) || value != Math.Truncate(value) || value == current.Slot)
+                    if (mode != RoomMode.Free || !(value >= 1 && value <= current.LastSlot) ||
+                        value != Math.Truncate(value) || value == current.Slot)
                         return false;
                     SwitchEpisode((int)value, playing);
                     return true;
@@ -255,13 +293,17 @@ namespace TwinPlay
             }
             Playback = new PlaybackState(current.Revision + 1, playing, position, now,
                 current.Slot, current.EpisodeRun, timeline, auto, current.LastSlot, rate, skipIntroSeconds,
-                current.PreviousSlot, current.NextSlot);
+                current.PreviousSlot, current.NextSlot, current.Viewing);
             return true;
         }
 
         public bool ReportVideoEnd(Guid id, long timeline)
         {
+            if (mode == RoomMode.ShortVideo)
+                return false;
             var current = Playback;
+            if (mode == RoomMode.Cinema)
+                return ReportCinemaEnd(id, timeline);
             EpisodePlaylist episodes;
             if (!current.AutoAdvance || !current.Playing || timeline != current.Timeline || handledEnd == timeline || reconnecting.Contains(id) ||
                 !playlists.TryGetValue(id, out episodes) || !episodes.HasVideo(current.Slot))
@@ -277,8 +319,11 @@ namespace TwinPlay
         private void SwitchEpisode(int slot, bool playing)
         {
             var current = Playback;
+            cinemaFinished = false;
             Playback = WithAvailability(new PlaybackState(current.Revision + 1, playing, 0, PlaybackState.Now,
-                slot, current.EpisodeRun + 1, current.Timeline + 1, current.AutoAdvance, slot, current.Rate, current.SkipIntroSeconds));
+                slot, current.EpisodeRun + 1, current.Timeline + 1, current.AutoAdvance, slot,
+                current.Rate, current.SkipIntroSeconds, viewing: current.Viewing));
+            RefreshViewing();
         }
     }
 }

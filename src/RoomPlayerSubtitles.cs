@@ -107,8 +107,7 @@ namespace TwinPlay
                         if (option != null && !string.IsNullOrEmpty(option.Id) && !string.IsNullOrEmpty(option.Label))
                             AddSettingsOption(option.Label, () => SelectWebSubtitle(option.Id), selected == option.Id);
                 if (webSubtitlesNeedLogin)
-                    AddSettingsOption("登录 B 站查看 CC 字幕…", () =>
-                        mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(LoginForSubtitle)));
+                    AddSettingsOption("CC 字幕需要登录 B 站，请查看右上角账号管理。", null);
                 else if (webSubtitles == null || webSubtitles.Length == 0)
                 {
                     var episode = source.IsBangumi ? "当前集" : "当前分 P";
@@ -138,19 +137,6 @@ namespace TwinPlay
         {
             webSubtitle = id;
             webSampleAfter = 0;
-        }
-
-        private void LoginForSubtitle()
-        {
-            LoginBilibili(reopenSubmission: true);
-        }
-
-        public void LoginBilibili(bool reopenSubmission = false, bool manageAccount = false)
-        {
-            var current = web;
-            BilibiliLoginWindow.Show(mainWindow, manageAccount);
-            if (web == current && web != null && source != null && (source.IsBangumi || reopenSubmission))
-                OpenWeb(source);
         }
 
         public Action CaptureBilibiliAccountRefresh()

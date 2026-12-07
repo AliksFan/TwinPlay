@@ -108,7 +108,11 @@ $arguments = @('/nologo', '/utf8output', '/codepage:65001', '/optimize+', '/targ
     "/resource:$src\BilibiliDialog.xaml,TwinPlay.BilibiliDialog.xaml",
     "/resource:$src\BilibiliLoginWindow.xaml,TwinPlay.BilibiliLoginWindow.xaml",
     "/resource:$src\FrameAlignment.xaml,TwinPlay.FrameAlignment.xaml",
+    "/resource:$src\DouyinPage.js,TwinPlay.DouyinPage.js",
     "/resource:$src\BilibiliPlayer.js,TwinPlay.BilibiliPlayer.js",
+    "/resource:$src\BilibiliShortFeed.js,TwinPlay.BilibiliShortFeed.js",
+    "/resource:$src\BilibiliInteractions.js,TwinPlay.BilibiliInteractions.js",
+    "/resource:$src\WorkSocial.js,TwinPlay.WorkSocial.js",
     "/resource:$src\WanRoom.js,TwinPlay.WanRoom.js") + $references + $sources.FullName
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }

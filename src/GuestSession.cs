@@ -34,6 +34,10 @@ namespace TwinPlay
         private readonly Action<GuestSession> reconnecting;
         private readonly Action<GuestSession, bool> chatAvailable;
         private readonly Action<GuestSession, RoomChatEntry[]> chatReceived;
+        private readonly Action<GuestSession, Guid, CinemaResult> cinemaResult;
+        private readonly Action<GuestSession, Guid, CinemaResult, long> cinemaEditReceived;
+        private readonly Action<GuestSession, Guid, ShortResult> shortResult;
+        private readonly Action<GuestSession, ShortReservations> shortReservationsChanged;
         private readonly Queue<ClockSample> clockSamples = new Queue<ClockSample>();
         private readonly RelayRouteReports routeReports;
         private Connection current;
@@ -56,7 +60,11 @@ namespace TwinPlay
             Action<GuestSession, Guid, AlignmentStatus> alignmentStatusChanged,
             Action<GuestSession, Guid, EpisodePlaylist> playlistReceived,
             string invitation = null, Action<GuestSession> reconnecting = null, string roomCode = null,
-            Action<GuestSession, bool> chatAvailable = null, Action<GuestSession, RoomChatEntry[]> chatReceived = null)
+            Action<GuestSession, bool> chatAvailable = null, Action<GuestSession, RoomChatEntry[]> chatReceived = null,
+            Action<GuestSession, Guid, CinemaResult> cinemaResult = null,
+            Action<GuestSession, Guid, ShortResult> shortResult = null,
+            Action<GuestSession, Guid, CinemaResult, long> cinemaEditReceived = null,
+            Action<GuestSession, ShortReservations> shortReservationsChanged = null)
         {
             this.source = source;
             this.invitation = invitation;
@@ -64,6 +72,10 @@ namespace TwinPlay
             this.reconnecting = reconnecting;
             this.chatAvailable = chatAvailable;
             this.chatReceived = chatReceived;
+            this.cinemaResult = cinemaResult;
+            this.cinemaEditReceived = cinemaEditReceived;
+            this.shortResult = shortResult;
+            this.shortReservationsChanged = shortReservationsChanged;
             if (!SupportsResume)
                 destination = new IPEndPoint(host, Network.Port);
             else
@@ -163,6 +175,8 @@ namespace TwinPlay
                         admitted(this, playlist, members, hostPlayback.AtLocalAnchor(PlaybackState.Now));
                         if (chatAvailable != null)
                             connection.Queue(Wire.Encode(Message.ClockRequest, output => output.Write(RoomChatEntry.CapabilityProbe)));
+                        if (shortReservationsChanged != null)
+                            connection.Queue(Wire.Encode(Message.ClockRequest, output => output.Write(Wire.ShortReservationProbe)));
                         if (HasPaths)
                         {
                             connection.Queue(Wire.Encode(Message.ClockRequest, output => output.Write(Wire.UpgradeProbe)));
@@ -464,7 +478,7 @@ namespace TwinPlay
                             (next.Revision == hostPlayback.Revision && next.Anchor <= hostPlayback.Anchor))
                             continue;
                         bool refreshed = next.Revision == hostPlayback.Revision;
-                        hostPlayback = next;
+                        hostPlayback = next.WithViewing(next.Viewing ?? hostPlayback.Viewing);
                         RoomLog.Write((refreshed ? "GUEST_SYNC " : "GUEST_PLAYBACK ") + hostPlayback);
                         PublishPlayback(PlaybackState.Now);
                         continue;
@@ -472,6 +486,38 @@ namespace TwinPlay
                     if (message == Message.ClockReply)
                     {
                         ReadClockReply(connection, input);
+                        continue;
+                    }
+                    if (message == Message.CinemaEdited)
+                    {
+                        var token = Wire.ReadId(input);
+                        var result = (CinemaResult)input.ReadByte();
+                        long assignedEntryId = Wire.ReadSequence(input);
+                        Wire.RequireEnd(input);
+                        if (token == Guid.Empty || result < CinemaResult.Applied || result > CinemaResult.Unavailable ||
+                            assignedEntryId != 0 && result != CinemaResult.Applied)
+                            throw new InvalidDataException("Invalid cinema result.");
+                        if (cinemaEditReceived != null)
+                            cinemaEditReceived(this, token, result, assignedEntryId);
+                        else if (cinemaResult != null)
+                            cinemaResult(this, token, result);
+                        continue;
+                    }
+                    if (message == Message.ShortReservations && connection.ShortReservationsSupported)
+                    {
+                        var reservations = ShortReservations.Read(input);
+                        shortReservationsChanged(this, reservations);
+                        continue;
+                    }
+                    if (message == Message.ShortResult)
+                    {
+                        var token = Wire.ReadId(input);
+                        var result = (ShortResult)input.ReadByte();
+                        Wire.RequireEnd(input);
+                        if (token == Guid.Empty || result < ShortResult.Applied || result > ShortResult.Unavailable)
+                            throw new InvalidDataException("Invalid short-video result.");
+                        if (shortResult != null)
+                            shortResult(this, token, result);
                         continue;
                     }
                     if (message == Message.ChatReady)
@@ -683,6 +729,12 @@ namespace TwinPlay
             double sent = Wire.ReadClock(input);
             double hostTime = Wire.ReadClock(input);
             Wire.RequireEnd(input);
+            if (sent == Wire.ShortReservationProbe)
+            {
+                lock (connectionGate)
+                    connection.ShortReservationsSupported = shortReservationsChanged != null && hostTime == Wire.ShortReservationCapability;
+                return;
+            }
             if (sent == Wire.UpgradeProbe)
             {
                 if (hostTime == Wire.UpgradeCapability && !connection.UpgradeProbed)
@@ -748,6 +800,82 @@ namespace TwinPlay
             QueueRequest(Wire.PlaybackRequest(action, value, episodeRun));
         }
 
+        public bool EditCinema(Guid token, CinemaCommand command)
+        {
+            if (token == Guid.Empty)
+                throw new ArgumentException("Invalid cinema request token.", "token");
+            return QueueRequest(Wire.Encode(Message.CinemaEdit, output =>
+            {
+                output.Write(token.ToByteArray());
+                command.Write(output);
+            }));
+        }
+
+        public bool PublishShortWork(Guid token, long selection, ShortWork work, Guid automaticRequestId = default(Guid))
+        {
+            if (work == null)
+                throw new ArgumentNullException("work");
+            return QueueShortRequest(Message.ShortPublish, token, selection, automaticRequestId, work);
+        }
+
+        public bool FailShortAdvance(Guid token, long selection, Guid requestId)
+        {
+            return QueueShortRequest(Message.ShortFailed, token, selection, requestId, null);
+        }
+
+        public bool ReserveShortWork(long selection, Guid token, ShortWork work)
+        {
+            return QueueShortReservation(Wire.Encode(Message.ShortReserve, output =>
+            {
+                output.Write(selection);
+                output.Write(token.ToByteArray());
+                output.Write(work != null);
+                if (work != null)
+                    work.Write(output);
+            }));
+        }
+
+        public bool UseShortReservation(Guid token, long selection, Guid reservation, Guid request)
+        {
+            return QueueShortReservation(Wire.Encode(Message.ShortUseReservation, output =>
+            {
+                output.Write(token.ToByteArray());
+                output.Write(selection);
+                output.Write(request.ToByteArray());
+                output.Write(reservation.ToByteArray());
+            }));
+        }
+
+        private bool QueueShortReservation(byte[] packet)
+        {
+            lock (connectionGate)
+                return current != null && current.ShortReservationsSupported && QueueRequest(packet);
+        }
+
+        private bool QueueShortRequest(Message message, Guid token, long selection, Guid request, ShortWork work)
+        {
+            if (token == Guid.Empty)
+                throw new ArgumentException("Invalid short-video request token.", "token");
+            return QueueRequest(Wire.Encode(message, output =>
+            {
+                output.Write(token.ToByteArray());
+                output.Write(selection);
+                output.Write(request.ToByteArray());
+                if (work != null)
+                    work.Write(output);
+            }));
+        }
+
+        public void ReportShortEnd(long selection, long episodeRun, long timeline)
+        {
+            QueueRequest(Wire.Encode(Message.ShortEnded, output =>
+            {
+                output.Write(selection);
+                output.Write(episodeRun);
+                output.Write(timeline);
+            }));
+        }
+
         public bool SendChat(Guid token, string text)
         {
             var normalized = RoomChatEntry.Normalize(text);
@@ -785,13 +913,12 @@ namespace TwinPlay
             QueueRequest(Wire.Encode(Message.AlignmentCancel, output => output.Write(request.ToByteArray())));
         }
 
-        private void QueueRequest(byte[] packet)
+        private bool QueueRequest(byte[] packet)
         {
             Connection connection;
             lock (connectionGate)
                 connection = !stop.IsCancellationRequested && current != null && current.Admitted ? current : null;
-            if (connection != null)
-                connection.Queue(packet);
+            return connection != null && connection.Queue(packet);
         }
 
         private struct ClockSample
@@ -840,6 +967,7 @@ namespace TwinPlay
             public double? UpgradeClockSent;
             public bool UpgradeProbed;
             public bool RouteStatusSupported;
+            public bool ShortReservationsSupported;
             public double? RelayAdmissionTick;
             public bool RelayOutcomeSent;
             public bool RelayOutcomeStaged;
@@ -873,13 +1001,15 @@ namespace TwinPlay
                 }
             }
 
-            public void Queue(byte[] packet)
+            public bool Queue(byte[] packet)
             {
-                if (!Requests.QueueControl(packet))
-                {
-                    RoomLog.Write("GUEST_REQUEST_QUEUE_FULL");
-                    Close();
-                }
+                if (Closed.IsCancellationRequested || Leaving)
+                    return false;
+                if (Requests.QueueControl(packet))
+                    return true;
+                RoomLog.Write("GUEST_REQUEST_QUEUE_FULL");
+                Close();
+                return false;
             }
 
             public bool CommitUpgrade(Stream next, RoomPath path, Guid challenge)

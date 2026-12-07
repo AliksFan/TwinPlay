@@ -17,7 +17,7 @@ namespace TwinPlay
         private StackPanel settingsHome, settingsOptions, introPage, offsetPage, biliSettingsGroup;
         private ScrollViewer settingsScroll;
         private TextBlock settingsTitle, rateValue, skipValue, offsetValue, subtitleValue, danmakuValue, introValidation;
-        private Button backMore, closeMore, rateButton, autoAdvance, skipSettings, subtitles, offsetSettings, saveIntro, accountButton;
+        private Button backMore, closeMore, rateButton, autoAdvance, skipSettings, subtitles, offsetSettings, saveIntro;
         private Border autoAdvanceTrack;
         private Ellipse autoAdvanceThumb;
         private TextBox introDuration;
@@ -42,7 +42,6 @@ namespace TwinPlay
             autoAdvanceThumb = Find<Ellipse>("AutoAdvanceThumb");
             skipSettings = Find<Button>("SkipSettings");
             subtitles = Find<Button>("Subtitles");
-            accountButton = Find<Button>("RoomLogin");
             offsetSettings = Find<Button>("OffsetSettings");
             saveIntro = Find<Button>("SaveIntroDuration");
             introDuration = Find<TextBox>("IntroDuration");
@@ -76,6 +75,7 @@ namespace TwinPlay
                 offsetInput.SelectAll();
             };
             InitializeChatSettings();
+            InitializeShortcuts();
         }
 
         private void ToggleMore(Control focus = null)
@@ -85,6 +85,7 @@ namespace TwinPlay
                 CloseMore(moreButton);
                 return;
             }
+            CloseViewingFlyout();
             CloseDanmaku();
             Chat.HideComposer();
             sidebar.Visibility = Visibility.Collapsed;
@@ -123,12 +124,15 @@ namespace TwinPlay
         {
             if (settingsPage != page)
                 settingsPage.Visibility = Visibility.Collapsed;
+            if (settingsPage == shortcutPage && page != shortcutPage && listeningSlot != null)
+                SelectShortcutSlot(null);
             settingsPage = page;
             Chat.SetPreview(page == chatSettingsPage);
             settingsFrom = from;
             settingsTitle.Text = title;
             backMore.Visibility = from == null ? Visibility.Collapsed : Visibility.Visible;
             page.Visibility = Visibility.Visible;
+            shortcutStatus.Visibility = page == shortcutPage ? Visibility.Visible : Visibility.Collapsed;
             settingsScroll.ScrollToTop();
             status.Visibility = page == offsetPage || page == settingsOptions && from == subtitles
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -230,27 +234,6 @@ namespace TwinPlay
             }
         }
 
-        public void ShowBilibiliIdentity(BilibiliAccountStatus identity, Action manage, bool open)
-        {
-            if (open)
-            {
-                settingsOptions.Children.Clear();
-                AddSettingsOption("UID " + identity.Uid, null, automationId: "BilibiliAccountUid");
-                AddSettingsOption("前往 B 站切换账号或退出", manage, automationId: "ManageBilibiliAccount");
-                OpenSettingsOptions(identity.Nickname, accountButton);
-            }
-            else if (settingsFrom == accountButton)
-            {
-                if (identity == null)
-                    ShowSettingsHome(accountButton);
-                else
-                {
-                    settingsTitle.Text = identity.Nickname;
-                    ((TextBlock)settingsOptions.Children[0]).Text = "UID " + identity.Uid;
-                }
-            }
-        }
-
         private void UpdateSettings(bool media)
         {
             bool sharedControls = state != null && !holdingForSolo;
@@ -270,12 +253,13 @@ namespace TwinPlay
             }
 
             bool advances = state != null && state.AutoAdvance;
+            autoAdvance.Visibility = IsShortVideo ? Visibility.Collapsed : Visibility.Visible;
             autoAdvanceTrack.Background = advances ? (Brush)mainWindow.FindResource("CinemaAccent") : SwitchOff;
             autoAdvanceThumb.Fill = advances ? SwitchOnThumb : Brushes.White;
             autoAdvanceThumb.HorizontalAlignment = advances ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             AutomationProperties.SetName(autoAdvance, advances ? "自动连播 · 开" : "自动连播 · 关");
 
-            bool offsetAvailable = inRoom && source != null && !holdingForSolo;
+            bool offsetAvailable = inRoom && !IsShortVideo && source != null && !holdingForSolo;
             offsetSettings.IsEnabled = offsetAvailable;
             offsetSettings.ToolTip = offsetAvailable ? null : "加入房间并选择本机片源后可以调整。";
             offsetValue.Text = offsetAvailable ? SignedOffset(PersonalOffset) + " 秒" : "—";
@@ -288,8 +272,7 @@ namespace TwinPlay
                 UpdateIntroAccess();
             else if (settingsPage == offsetPage && !offsetAvailable ||
                 settingsFrom == subtitles && !subtitles.IsEnabled ||
-                settingsFrom == rateButton && !rateButton.IsEnabled ||
-                settingsFrom == accountButton && !biliSource)
+                settingsFrom == rateButton && !rateButton.IsEnabled)
                 ShowSettingsHome(closeMore);
         }
     }

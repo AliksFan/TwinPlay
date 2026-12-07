@@ -12,7 +12,8 @@ param(
     [string]$VlcDirectory,
     [ValidateRange(20,900)][int]$TimeoutSeconds = 230,
     [switch]$PhysicalInput,
-    [switch]$Child
+    [switch]$Child,
+    [int]$ExpectedProtocol
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,9 +23,12 @@ $ScenarioScript = (Resolve-Path -LiteralPath $ScenarioScript).Path
 $package = Get-Content -Raw -LiteralPath $PackageManifest | ConvertFrom-Json
 $exe = (Get-Item -LiteralPath $package.executable.path).FullName
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
+if (!$ExpectedProtocol -and $ExpectedVersion -in '0.1.0-preview.28','0.1.0-preview.29','0.2.0') {
+    $ExpectedProtocol = 10
+}
 if ($version -ne $ExpectedVersion -or $version -ne $package.version -or
     (Get-FileHash -LiteralPath $exe).Hash -ne $package.executable.sha256 -or
-    ($ExpectedVersion -in '0.1.0-preview.28','0.1.0-preview.29','0.2.0' -and $package.protocol -ne 10)) {
+    ($ExpectedProtocol -and $package.protocol -ne $ExpectedProtocol)) {
     throw "Expected the exact packaged $ExpectedVersion executable."
 }
 if ($VlcDirectory) { $VlcDirectory = (Resolve-Path -LiteralPath $VlcDirectory).Path }
@@ -36,6 +40,7 @@ if (!$Child) {
         ScenarioScript = $ScenarioScript; PriorRelease = $PriorRelease; BaselineRoot = $BaselineRoot
         Roles = $Roles; Case = $Case; ExpectedVersion = $ExpectedVersion; Child = $true; Network = $Network
     }
+    if ($ExpectedProtocol) { $vars.ExpectedProtocol = $ExpectedProtocol }
     if ($VlcDirectory) { $vars.VlcDirectory = $VlcDirectory }
     $requestFile = Join-Path $output 'request.json'
     $vars | ConvertTo-Json | Set-Content -LiteralPath $requestFile -Encoding UTF8
@@ -154,7 +159,18 @@ function Start-Preview28Role([string]$Role, [string]$Executable = $exe) {
     $start.EnvironmentVariables['TWINPLAY_LOG_DIR'] = $logs
     $start.EnvironmentVariables['TWINPLAY_PLAYLIST_DATA'] = Join-Path $profile 'playlist'
     $start.EnvironmentVariables['TWINPLAY_WEBVIEW_DATA'] = Join-Path $profile 'webview'
+    $start.EnvironmentVariables['TWINPLAY_DOUYIN_WEBVIEW_DATA'] = Join-Path $profile 'douyin-webview'
+    if ($Role -eq 'host') {
+        if ($env:TP_VIEWING_HOST_BILI_PROFILE) {
+            $start.EnvironmentVariables['TWINPLAY_WEBVIEW_DATA'] = $env:TP_VIEWING_HOST_BILI_PROFILE
+        }
+        if ($env:TP_VIEWING_HOST_DOUYIN_PROFILE) {
+            $start.EnvironmentVariables['TWINPLAY_DOUYIN_WEBVIEW_DATA'] = $env:TP_VIEWING_HOST_DOUYIN_PROFILE
+        }
+    }
     $start.EnvironmentVariables['TWINPLAY_CHAT_DATA'] = Join-Path $profile 'chat'
+    $start.EnvironmentVariables['TWINPLAY_SHORT_DATA'] = Join-Path $profile 'short'
+    $start.EnvironmentVariables['TWINPLAY_SHORTCUT_DATA'] = Join-Path $profile 'shortcuts'
     if ($VlcDirectory) {
         $start.EnvironmentVariables['TWINPLAY_VLC_HOME'] = $VlcDirectory
     } else { $start.EnvironmentVariables.Remove('TWINPLAY_VLC_HOME') }

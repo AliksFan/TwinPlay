@@ -19,6 +19,7 @@ namespace TwinPlay
         internal sealed class Slot
         {
             public string FilePath { get; set; }
+            public bool LocalPlaceholder { get; set; }
             public string Bvid { get; set; }
             public int Part { get; set; }
             public long Cid { get; set; }
@@ -33,7 +34,7 @@ namespace TwinPlay
                     return null;
                 return new Slot
                 {
-                    FilePath = source.FilePath, Bvid = source.Bvid, Part = source.Part, Cid = source.Cid,
+                    FilePath = source.FilePath, LocalPlaceholder = source.IsLocalPlaceholder, Bvid = source.Bvid, Part = source.Part, Cid = source.Cid,
                     Title = source.Title, ShowTitle = source.ShowTitle,
                     EpisodeId = source.EpisodeId, SeasonId = source.SeasonId
                 };
@@ -44,6 +45,12 @@ namespace TwinPlay
                 if (Part < 0 || Part > EpisodePlaylist.MaxSlots || Cid < 0 || EpisodeId < 0 || SeasonId < 0 ||
                     (Bvid != null && !EpisodeSource.IsBvid(Bvid)))
                     throw new InvalidDataException("Invalid playlist source.");
+                if (LocalPlaceholder)
+                {
+                    if (FilePath != null || Bvid != null || EpisodeId != 0 || SeasonId != 0 || Part != 0 || Cid != 0)
+                        throw new InvalidDataException("Invalid local placeholder.");
+                    return new EpisodeSource((string)null);
+                }
                 if (FilePath != null)
                 {
                     if (Bvid != null || EpisodeId != 0 || SeasonId != 0 || Part != 0 || Cid != 0 ||
@@ -60,6 +67,8 @@ namespace TwinPlay
 
             internal bool HasSameIdentity(Slot other)
             {
+                if (LocalPlaceholder || other.LocalPlaceholder)
+                    return LocalPlaceholder == other.LocalPlaceholder;
                 if (FilePath != null || other.FilePath != null)
                     return string.Equals(FilePath, other.FilePath, StringComparison.OrdinalIgnoreCase);
                 if (EpisodeId != 0 || other.EpisodeId != 0)
@@ -107,12 +116,14 @@ namespace TwinPlay
             public Snapshot Playlist { get; set; }
         }
 
-        internal EpisodeLibrary()
+        internal EpisodeLibrary() : this(false) { }
+
+        internal EpisodeLibrary(bool cinema)
         {
             var directory = Environment.GetEnvironmentVariable("TWINPLAY_PLAYLIST_DATA");
             if (string.IsNullOrWhiteSpace(directory))
                 directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TwinPlay");
-            path = Path.GetFullPath(Path.Combine(directory, "episode-library.json"));
+            path = Path.GetFullPath(Path.Combine(directory, cinema ? "cinema-episode-library.json" : "episode-library.json"));
             using (var hash = SHA256.Create())
                 mutexName = "Global\\TwinPlay.EpisodeLibrary." +
                     Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(path.ToUpperInvariant()))).Replace('/', '_');

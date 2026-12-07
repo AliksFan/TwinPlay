@@ -25,11 +25,13 @@ namespace TwinPlay
         public readonly int NextSlot;
         public readonly double Rate;
         public readonly int SkipIntroSeconds;
+        public readonly RoomViewingState Viewing;
         public const int MaxSkipIntroSeconds = 3600;
 
         public PlaybackState(long revision, bool playing, double position, double anchor,
             int slot, long episodeRun, long timeline, bool autoAdvance, int lastSlot,
-            double rate = 1, int skipIntroSeconds = 90, int previousSlot = 0, int nextSlot = 0)
+            double rate = 1, int skipIntroSeconds = 90, int previousSlot = 0, int nextSlot = 0,
+            RoomViewingState viewing = null)
         {
             Revision = revision;
             Playing = playing;
@@ -44,6 +46,7 @@ namespace TwinPlay
             NextSlot = nextSlot;
             Rate = rate;
             SkipIntroSeconds = skipIntroSeconds;
+            Viewing = viewing;
         }
 
         public static double Now
@@ -59,13 +62,13 @@ namespace TwinPlay
         public PlaybackState AtLocalAnchor(double anchor)
         {
             return new PlaybackState(Revision, Playing, Position, anchor, Slot, EpisodeRun, Timeline,
-                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot, Viewing);
         }
 
         public PlaybackState SnapshotAt(double now)
         {
             return new PlaybackState(Revision, Playing, PositionAt(now), now, Slot, EpisodeRun, Timeline,
-                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot, Viewing);
         }
 
         public PlaybackState WithAvailability(int lastSlot, int previousSlot, int nextSlot, bool advanceRevision)
@@ -73,7 +76,7 @@ namespace TwinPlay
             if (lastSlot == LastSlot && previousSlot == PreviousSlot && nextSlot == NextSlot)
                 return this;
             return new PlaybackState(Revision + (advanceRevision ? 1 : 0), Playing, Position, Anchor,
-                Slot, EpisodeRun, Timeline, AutoAdvance, lastSlot, Rate, SkipIntroSeconds, previousSlot, nextSlot);
+                Slot, EpisodeRun, Timeline, AutoAdvance, lastSlot, Rate, SkipIntroSeconds, previousSlot, nextSlot, Viewing);
         }
 
         public PlaybackState PausedAt(double position)
@@ -84,7 +87,13 @@ namespace TwinPlay
         public PlaybackState WithPlayhead(double position, bool playing)
         {
             return new PlaybackState(Revision + 1, playing, position, Now, Slot, EpisodeRun, Timeline,
-                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot);
+                AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot, Viewing);
+        }
+
+        public PlaybackState WithViewing(RoomViewingState viewing)
+        {
+            return Viewing == viewing ? this : new PlaybackState(Revision, Playing, Position, Anchor, Slot,
+                EpisodeRun, Timeline, AutoAdvance, LastSlot, Rate, SkipIntroSeconds, PreviousSlot, NextSlot, viewing);
         }
 
         public static bool IsValidRate(double rate)
