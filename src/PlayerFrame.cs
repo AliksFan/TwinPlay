@@ -33,9 +33,21 @@ namespace TwinPlay
             request(PlaybackAction.Seek, Math.Max(0, localPosition - PersonalOffset), state.EpisodeRun);
         }
 
+        internal string ManualOffsetUnavailable
+        {
+            get
+            {
+                if (!inRoom)
+                    return "加入房间后可以调整个人偏移。";
+                if (IsShortVideo || holdingForSolo)
+                    return "当前观看状态暂不可调整个人偏移。";
+                return AlignmentIdentity == null || AlignmentIdentity.Id == Guid.Empty ? "请先打开本机当前集的视频。" : null;
+            }
+        }
+
         private void ApplyOffset(bool reset)
         {
-            if (!inRoom || holdingForSolo || source == null)
+            if (ManualOffsetUnavailable != null || !source.IsAvailable)
                 return;
             double value = 0;
             if (!reset && !(double.TryParse(offsetInput.Text.Trim().Replace('−', '-'),
@@ -64,6 +76,7 @@ namespace TwinPlay
             }
             if (previous != value || follow)
             {
+                BeginPlaybackAlignment();
                 webSerial++;
                 webSampleAfter = 0;
                 Update(true, checkLocalState: true, moved: true);
@@ -74,7 +87,7 @@ namespace TwinPlay
         private void UpdateAlignmentIdentity()
         {
             AlignmentIdentity = state == null ? null : new AlignmentSource(
-                source == null ? Guid.Empty : Guid.NewGuid(), state.EpisodeRun, state.Slot);
+                source == null || !source.IsAvailable ? Guid.Empty : Guid.NewGuid(), state.EpisodeRun, state.Slot);
             var changed = AlignmentChanged;
             if (changed != null)
                 changed();

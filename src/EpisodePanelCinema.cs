@@ -14,16 +14,25 @@ namespace TwinPlay
         private RoomViewingState viewing;
         private Action<CinemaCommand, Action<CinemaResult, long>> editCinema;
         private Action cinemaFileChanged;
+        private Func<bool> supportsCinemaUndo;
+        private Dictionary<long, EpisodeSource> retiredCinemaSources;
+        private long retiredCinemaVersion;
         private EpisodeSource[] cinemaSeedSources;
+        private Dictionary<long, EpisodeSource> soloCinemaSources;
+        private bool cinemaContextChanged;
+        private long bindingRevision;
+        private long cinemaAccessRevision;
+        private bool showingCinemaUndoSuccess;
 
         private bool InCinema { get { return viewing != null && viewing.Mode == RoomMode.Cinema; } }
         private bool InShortVideo { get { return viewing != null && viewing.Mode == RoomMode.ShortVideo; } }
         private CinemaPlaylist Cinema { get { return viewing.Cinema; } }
 
-        public void AttachCinema(Action<CinemaCommand, Action<CinemaResult, long>> edit, Action fileChanged)
+        public void AttachCinema(Action<CinemaCommand, Action<CinemaResult, long>> edit, Action fileChanged, Func<bool> supportsUndo)
         {
             editCinema = edit;
             cinemaFileChanged = fileChanged;
+            supportsCinemaUndo = supportsUndo;
         }
 
         public EpisodePlaylist CaptureCinemaSeed()
@@ -32,10 +41,39 @@ namespace TwinPlay
             return EpisodePlaylist.FromCinemaSources(cinemaSeedSources);
         }
 
-        public void ResetCinemaSession()
+        public void SuspendSoloCinema(bool keepBindings)
+        {
+            soloCinemaSources = cinemaSources.ToDictionary(pair => pair.Key, pair => pair.Value.CopyWithOffset());
+            if (!keepBindings)
+                ResetCinemaBindings();
+        }
+
+        public void RestoreSoloCinema()
+        {
+            ResetCinemaBindings();
+            foreach (var pair in soloCinemaSources)
+                cinemaSources.Add(pair.Key, pair.Value);
+            soloCinemaSources = null;
+        }
+
+        private void ResetCinemaBindings()
         {
             cinemaSources.Clear();
+            cinemaNames.Clear();
+            retiredCinemaSources = null;
             cinemaSeedSources = null;
+            cinemaContextChanged = true;
+        }
+
+        public int PersonalSlotForCinema(int slot)
+        {
+            var source = CinemaSourceAt(slot);
+            if (source == null || source.IsLocalPlaceholder)
+                return 0;
+            var identity = CinemaSourceKey(source);
+            if (CinemaSourceKey(PersonalSourceAt(slot)) == identity)
+                return slot;
+            return sources.FindIndex(candidate => CinemaSourceKey(candidate) == identity) + 1;
         }
 
         private void ApplyViewing(PlaybackState next, PlaybackState previous)
@@ -45,15 +83,20 @@ namespace TwinPlay
             bool wasCinema = InCinema;
             bool wasShort = InShortVideo;
             var selection = SelectedIndices();
-            bool changedPlaylist = nextViewing != null &&
-                (oldViewing == null || oldViewing.Cinema.Version != nextViewing.Cinema.Version);
+            bool changedSession = cinemaContextChanged;
+            cinemaContextChanged = false;
+            bool changedPlaylist = nextViewing != null && (changedSession ||
+                oldViewing == null || oldViewing.Cinema.Version != nextViewing.Cinema.Version);
             viewing = nextViewing;
+
+            if (showingCinemaUndoSuccess && (changedPlaylist || previous != null && previous.EpisodeRun != next.EpisodeRun))
+                SetEpisodeNotice("");
 
             if (changedPlaylist)
             {
-                var retained = new HashSet<long>(Cinema.CopyEntries().Select(entry => entry.Id));
-                foreach (long id in cinemaSources.Keys.Where(id => !retained.Contains(id)).ToArray())
-                    cinemaSources.Remove(id);
+                if (InCinema)
+                    InvalidateCinemaUndo("共享分集表已被编辑，不能撤销上次操作。");
+                UpdateCinemaBindings(wasCinema && !changedSession ? oldViewing.Cinema : null);
                 if (InCinema && !wasCinema && cinemaSeedSources != null)
                 {
                     for (int index = 0; index < Math.Min(Cinema.Length, cinemaSeedSources.Length); index++)
@@ -69,12 +112,15 @@ namespace TwinPlay
             if (InCinema && !wasCinema)
                 cinemaSeedSources = null;
 
-            bool changedMode = wasCinema != InCinema || wasShort != InShortVideo;
+            bool changedMode = changedSession || wasCinema != InCinema || wasShort != InShortVideo;
             if (changedMode)
             {
                 InvalidatePickers();
+                cinemaNames.Clear();
+                retiredCinemaSources = null;
+                ClearEpisodeUndo();
                 Find<Button>("ShowEpisodes").Visibility = InShortVideo ? Visibility.Collapsed : Visibility.Visible;
-                AutomationProperties.SetName(list, InCinema ? "共享分集表" : "本机分集表");
+                UpdateEpisodeListName();
                 if (InShortVideo && showingEpisodes && Find<Border>("MembersPanel").IsVisible)
                     ShowSidebar(false);
                 SetEpisodeNotice("");
@@ -91,13 +137,55 @@ namespace TwinPlay
                     .Where(index => selectedIds.Contains(Cinema.At(index + 1).Id)).ToArray();
                 RefreshRows(retainedSelection.Length == 0 ? new[] { next.Slot - 1 } : retainedSelection);
             }
-            else if (previous == null || previous.Slot != next.Slot)
-                RefreshRows(new[] { next.Slot - 1 });
-            else if (previous.LastSlot != next.LastSlot && gesture == null)
+            else if (previous == null || !InCinema && previous.LastSlot != next.LastSlot && gesture == null)
                 RefreshRows(selection);
+            else if (previous.Slot != next.Slot || previous.Playing != next.Playing ||
+                InCinema && oldViewing.CurrentCinemaEntryId != viewing.CurrentCinemaEntryId)
+                UpdatePlaybackRows(previous.Slot);
 
-            if (InCinema && (viewing.CinemaFinished || oldViewing != null && oldViewing.CinemaFinished))
-                SetEpisodeNotice(viewing.CinemaFinished ? "分集已播完" : "");
+            if (InCinema && previous != null && previous.EpisodeRun != next.EpisodeRun)
+                InvalidateCinemaUndo("已切换分集或播放轮次，不能撤销上次操作。");
+        }
+
+        private void UpdateEpisodeListName()
+        {
+            AutomationProperties.SetName(list, InCinema && inRoom ? "共享分集表" : "本机分集表");
+        }
+
+        private void InvalidateCinemaUndo(string reason)
+        {
+            if (undoEpisodeEdit != null)
+                ShowEpisodeResult(reason);
+        }
+
+        private void UpdateCinemaBindings(CinemaPlaylist previous)
+        {
+            bool adjacent = InCinema && previous != null && previous.Version + 1 == Cinema.Version;
+            var restored = Cinema.RestoredLocalBindings;
+            if (adjacent && restored != null && retiredCinemaSources != null && retiredCinemaVersion == previous.Version)
+            {
+                foreach (var pair in restored)
+                {
+                    EpisodeSource binding;
+                    if (!cinemaSources.ContainsKey(pair.Key) && retiredCinemaSources.TryGetValue(pair.Value, out binding))
+                        cinemaSources.Add(pair.Key, binding);
+                }
+            }
+
+            retiredCinemaSources = null;
+            var retained = new HashSet<long>(Cinema.CopyEntries().Select(entry => entry.Id));
+            foreach (long id in cinemaSources.Keys.Where(id => !retained.Contains(id)).ToArray())
+            {
+                var source = cinemaSources[id];
+                if (adjacent && source.FilePath != null)
+                {
+                    if (retiredCinemaSources == null)
+                        retiredCinemaSources = new Dictionary<long, EpisodeSource>();
+                    retiredCinemaSources.Add(id, source);
+                    retiredCinemaVersion = Cinema.Version;
+                }
+                cinemaSources.Remove(id);
+            }
         }
 
         private EpisodeSource CinemaSourceAt(int slot)
@@ -118,10 +206,16 @@ namespace TwinPlay
 
         private void BindCinemaSource(long id, EpisodeSource source)
         {
-            cinemaSources[id] = source;
-            int slot = FindCinemaSlot(id);
-            if (InCinema && slot != 0)
-                RefreshCinemaBindings(id == viewing.CurrentCinemaEntryId);
+            BindCinemaSources(new[] { new KeyValuePair<long, EpisodeSource>(id, source) });
+        }
+
+        private void BindCinemaSources(IReadOnlyList<KeyValuePair<long, EpisodeSource>> bindings)
+        {
+            foreach (var binding in bindings)
+                cinemaSources[binding.Key] = binding.Value;
+            bindingRevision++;
+            InvalidateCinemaUndo("本机补片已变化，不能撤销上次操作。");
+            RefreshCinemaBindings(bindings.Any(binding => binding.Key == viewing.CurrentCinemaEntryId));
         }
 
         private void RefreshCinemaBindings(bool includesCurrent)
@@ -179,7 +273,8 @@ namespace TwinPlay
         {
             var entries = Cinema.CopyEntries().ToList();
             entries.Insert(Math.Min(index, entries.Count), default(CinemaEntry));
-            SubmitCinemaLayout(entries.ToArray(), selection: new[] { index });
+            SubmitCinemaLayout(entries.ToArray(), selection: new[] { index },
+                notice: inRoom ? null : "已添加空位", undoSources: inRoom ? null : CaptureCinemaSources());
         }
 
         private void MoveCinema(int[] selected, int boundary)
@@ -193,15 +288,23 @@ namespace TwinPlay
             if (entries.SequenceEqual(reordered))
                 SelectIndices(selection);
             else
-                SubmitCinemaLayout(reordered.ToArray(), selection: selection);
+                SubmitCinemaLayout(reordered.ToArray(), selection: selection,
+                    notice: inRoom ? null : "已调整分集顺序", undoSources: inRoom ? null : CaptureCinemaSources());
         }
 
         private void ClearCinemaSlots(int[] selected)
         {
             var entries = Cinema.CopyEntries();
-            foreach (int index in selected.Where(index => index < entries.Length))
+            int cleared = 0;
+            foreach (int index in selected)
+            {
+                if (index >= entries.Length || entries[index].Id == 0)
+                    continue;
                 entries[index] = default(CinemaEntry);
-            SubmitCinemaLayout(entries, selection: selected);
+                cleared++;
+            }
+            SubmitCinemaLayout(entries, selection: selected, notice: "已设为空位 · " + cleared + " 格",
+                undoSources: CaptureCinemaSources(), clearingSlots: true);
         }
 
         private EpisodeSource[] CaptureCinemaSources()
@@ -218,10 +321,11 @@ namespace TwinPlay
 
         private static string CinemaSourceKey(EpisodeSource source)
         {
-            return source.IsWeb ? source.Url : "local:" + (source.FilePath ?? "").ToUpperInvariant();
+            return source == null ? null : source.IsWeb ? source.Url : "local:" + (source.FilePath ?? "").ToUpperInvariant();
         }
 
-        private void ReplaceCinemaPlaylist(EpisodeSource[] replacement, bool archive, string notice = null)
+        private void ReplaceCinemaPlaylist(EpisodeSource[] replacement, bool archive, string notice = null,
+            bool undoable = false, bool undoing = false, bool archiveBefore = false)
         {
             if (!InCinema || !canControl)
                 return;
@@ -257,7 +361,7 @@ namespace TwinPlay
                 }
             }
             SubmitCinemaLayout(entries, newSources.ToArray(), archive ? EpisodeLibrary.Snapshot.Capture(before) : null,
-                notice: notice);
+                notice: notice, undoSources: undoable ? before : null, undoing: undoing, archiveBefore: archiveBefore);
         }
 
         private void OrderCinema()
@@ -280,7 +384,8 @@ namespace TwinPlay
         }
 
         private void SubmitCinemaLayout(CinemaEntry[] entries, EpisodeSource[] newSources = null,
-            EpisodeLibrary.Snapshot archive = null, int[] selection = null, string notice = null)
+            EpisodeLibrary.Snapshot archive = null, int[] selection = null, string notice = null,
+            EpisodeSource[] undoSources = null, bool undoing = false, bool clearingSlots = false, bool archiveBefore = false)
         {
             if (!InCinema || !canControl)
                 return;
@@ -291,14 +396,21 @@ namespace TwinPlay
             }
             var table = Cinema;
             int room = roomGeneration;
+            long bindings = bindingRevision;
+            long access = cinemaAccessRevision;
+            long originalRun = state.EpisodeRun;
             long current = viewing.CurrentCinemaEntryId;
             long? confirmed = null;
             if (current != 0 && !entries.Any(entry => entry.Id == current))
             {
                 confirmed = state.EpisodeRun;
-                if (!ConfirmCinemaClear() || room != roomGeneration || !CheckCinemaTable(table))
+                if (!undoing && !ConfirmCinemaClear() || room != roomGeneration || access != cinemaAccessRevision ||
+                    !CheckCinemaTable(table))
                     return;
             }
+            if (archiveBefore && archive != null && !TryLibraryOperation("无法归档当前分集表，已保留当前排列。",
+                () => cinemaLibrary.Save(null, archive)))
+                return;
             var command = CinemaCommand.Layout(table.Version, entries, confirmed);
             editCinema(command, (result, firstId) =>
             {
@@ -315,16 +427,54 @@ namespace TwinPlay
                         RefreshCinemaBindings(viewing.CurrentCinemaEntryId >= firstId &&
                             viewing.CurrentCinemaEntryId - firstId < newSources.Length);
                 }
-                if (archive != null && !TryLibraryOperation("共享分集已更新，但无法写入历史。", () => cinemaLibrary.Save(null, archive)))
+                if (archive != null && !archiveBefore && !TryLibraryOperation("共享分集已更新，但无法写入历史。", () => cinemaLibrary.Save(null, archive)))
                     return;
                 list.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (room != roomGeneration || !InCinema || Cinema.Version != table.Version + 1)
                         return;
-                    if (selection != null && !confirmed.HasValue)
+                    if (selection != null && (!confirmed.HasValue || clearingSlots))
                         SelectIndices(selection);
-                    if (notice != null && !viewing.CinemaFinished)
-                        SetEpisodeNotice(notice);
+                    if (undoSources != null && access == cinemaAccessRevision && canControl && bindings == bindingRevision &&
+                        (!clearingSlots || state.EpisodeRun == originalRun + (confirmed.HasValue ? 1 : 0)))
+                    {
+                        var applied = Cinema;
+                        long run = state.EpisodeRun;
+                        ShowEpisodeResult(notice, () =>
+                        {
+                            if (room == roomGeneration && bindings == bindingRevision && CheckCinemaTable(applied) &&
+                                state.EpisodeRun == run)
+                                UndoCinemaPlaylist(applied, run, undoSources);
+                            else
+                                ShowCinemaFeedback("共享分集、补片或当前播放已变化，未能撤销。", true);
+                        });
+                    }
+                    else if (undoSources != null)
+                        ShowEpisodeResult(notice + " · 权限、补片或播放轮次已变化，无法撤销。");
+                    else if (notice != null)
+                        SetEpisodeNotice(notice, cinemaUndoSuccess: undoing);
+                }));
+            });
+        }
+
+        private void UndoCinemaPlaylist(CinemaPlaylist applied, long run, EpisodeSource[] fallback)
+        {
+            if (!supportsCinemaUndo())
+            {
+                ReplaceCinemaPlaylist(fallback, archive: false, undoing: true,
+                    notice: "已恢复共享分集表。房主版本较旧，其他成员可能需要重新补片。");
+                return;
+            }
+            int room = roomGeneration;
+            editCinema(CinemaCommand.UndoLayout(applied.Version, run), (result, _) =>
+            {
+                if (result != CinemaResult.Applied)
+                    return;
+                list.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (room == roomGeneration && InCinema && Cinema.Version == applied.Version + 1)
+                        SetEpisodeNotice(inRoom ? "已撤销，原分集表已恢复。旧版成员或错过原布局的成员可能需要重新补片。" :
+                            "已撤销，原分集表已恢复。", cinemaUndoSuccess: true);
                 }));
             });
         }
@@ -341,7 +491,8 @@ namespace TwinPlay
             var content = new StackPanel { Margin = new Thickness(20), Resources = window.Resources };
             content.Children.Add(new TextBlock
             {
-                Text = "当前集正在播放，是否删除？", FontSize = 17, FontWeight = FontWeights.SemiBold
+                Text = state.Playing ? "当前集正在播放，是否删除？" : "当前集已暂停，是否删除？",
+                FontSize = 17, FontWeight = FontWeights.SemiBold
             });
             var actions = new StackPanel
             {

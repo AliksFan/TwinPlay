@@ -18,6 +18,7 @@ namespace TwinPlay
         private double subtitleDeadline;
         private string subtitleError;
         private bool refreshSubtitleFrame;
+        private bool choosingSubtitle;
         private string webSubtitle = "";
         private string webSubtitleObserved;
         private BilibiliSubtitleOption[] webSubtitles;
@@ -27,7 +28,7 @@ namespace TwinPlay
         private void ResetSubtitles()
         {
             if (settingsFrom == subtitles)
-                ShowSettingsHome(closeMore);
+                ShowSettingsHome();
             subtitleFiles.Clear();
             subtitleTracks.Clear();
             localSubtitle = loadingSubtitle = null;
@@ -45,6 +46,8 @@ namespace TwinPlay
             webSubtitlesKnown = false;
             webSubtitlesNeedLogin = false;
             webSubtitleObserved = null;
+            if (morePanel.IsVisible && settingsFrom == subtitles && web != null)
+                OpenSubtitleSettings();
         }
 
         private void FindLocalSubtitles(string video)
@@ -90,9 +93,11 @@ namespace TwinPlay
                     candidate != null && candidate.Id == id);
                 return option == null ? "开启" : option.Label;
             }
-            if (localSubtitle != null)
-                return Path.GetFileName(localSubtitle);
-            return player.Spu < 0 ? "关闭" : "开启";
+            int selected = player.Spu;
+            foreach (var file in subtitleTracks)
+                if (file.Value == selected)
+                    return Path.GetFileName(file.Key);
+            return selected < 0 ? "关闭" : "开启";
         }
 
         private void OpenSubtitleSettings()
@@ -101,13 +106,17 @@ namespace TwinPlay
             if (web != null)
             {
                 var selected = webSubtitleObserved ?? webSubtitle;
-                AddSettingsOption("关闭字幕", () => SelectWebSubtitle(""), selected.Length == 0);
+                AddSettingsOption("关闭字幕", () => SelectWebSubtitle(""), selected.Length == 0, stayOpen: true);
                 if (webSubtitles != null)
                     foreach (var option in webSubtitles)
                         if (option != null && !string.IsNullOrEmpty(option.Id) && !string.IsNullOrEmpty(option.Label))
-                            AddSettingsOption(option.Label, () => SelectWebSubtitle(option.Id), selected == option.Id);
+                            AddSettingsOption(option.Label, () => SelectWebSubtitle(option.Id), selected == option.Id,
+                                automationId: "WebSubtitle:" + option.Id, stayOpen: true);
                 if (webSubtitlesNeedLogin)
-                    AddSettingsOption("CC 字幕需要登录 B 站，请查看右上角账号管理。", null);
+                {
+                    AddSettingsOption("未登录 · 登录后查看 CC 字幕", null);
+                    HintAccountLogin("B 站");
+                }
                 else if (webSubtitles == null || webSubtitles.Length == 0)
                 {
                     var episode = source.IsBangumi ? "当前集" : "当前分 P";
@@ -118,17 +127,21 @@ namespace TwinPlay
             else if (player != null)
             {
                 int selectedTrack = player.Spu;
-                AddSettingsOption("关闭字幕", () => SelectLocalSubtitle(null), localSubtitle == null && selectedTrack < 0);
+                AddSettingsOption("关闭字幕", () => SelectLocalSubtitle(null), selectedTrack < 0,
+                    stayOpen: true, updateSelection: false);
                 foreach (var path in subtitleFiles)
+                {
+                    int track;
                     AddSettingsOption(Path.GetFileName(path), () => SelectLocalSubtitle(path),
-                        string.Equals(localSubtitle, path, StringComparison.OrdinalIgnoreCase));
+                        subtitleTracks.TryGetValue(path, out track) && selectedTrack == track,
+                        stayOpen: true, updateSelection: false);
+                }
                 if (duration > 0)
                     foreach (var track in player.SpuDescription)
                         if (track.Id >= 0 && !subtitleTracks.ContainsValue(track.Id))
                             AddSettingsOption(track.Name, () => SelectEmbeddedSubtitle(track.Id),
-                                localSubtitle == null && selectedTrack == track.Id);
-                AddSettingsOption("导入字幕文件…", () =>
-                    mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ImportSubtitle)));
+                                selectedTrack == track.Id, stayOpen: true, updateSelection: false);
+                AddSettingsOption("导入字幕文件…", QueueSubtitleImport, stayOpen: true, updateSelection: false);
             }
             OpenSettingsOptions("字幕", subtitles);
         }
@@ -154,6 +167,10 @@ namespace TwinPlay
 
         private void ReadWebSubtitles(BilibiliSample sample)
         {
+            var previous = webSubtitles;
+            var previousKnown = webSubtitlesKnown;
+            var previousLogin = webSubtitlesNeedLogin;
+            var previousSelected = webSubtitleObserved ?? webSubtitle;
             if (sample.SubtitleLoginRequired && !webSubtitlesNeedLogin)
                 RoomLog.Write("BILI_CC_LOGIN_REQUIRED cid=" + sample.Cid);
             webSubtitlesNeedLogin = sample.SubtitleLoginRequired;
@@ -162,7 +179,7 @@ namespace TwinPlay
                 webSubtitles = null;
                 webSubtitlesKnown = false;
             }
-            if (sample.SubtitleAvailable)
+            if (sample.SubtitleAvailable && !webSubtitlesNeedLogin)
             {
                 if (!webSubtitlesKnown)
                     RoomLog.Write("BILI_CC_OPTIONS cid=" + sample.Cid + " count=" +
@@ -171,28 +188,60 @@ namespace TwinPlay
                 webSubtitles = sample.SubtitleOptions;
             }
             webSubtitleObserved = sample.Subtitle;
+            if (morePanel.IsVisible && settingsFrom == subtitles &&
+                (previousKnown != webSubtitlesKnown || previousLogin != webSubtitlesNeedLogin ||
+                    previousSelected != (webSubtitleObserved ?? webSubtitle) || !SameWebSubtitles(previous, webSubtitles)))
+                OpenSubtitleSettings();
         }
 
-        private void ImportSubtitle()
+        private static bool SameWebSubtitles(BilibiliSubtitleOption[] first, BilibiliSubtitleOption[] second)
         {
-            if (player == null || source == null)
+            if (first == second)
+                return true;
+            if (first == null || second == null || first.Length != second.Length)
+                return false;
+            for (int i = 0; i < first.Length; i++)
+                if (first[i] != second[i] && (first[i] == null || second[i] == null ||
+                    first[i].Id != second[i].Id || first[i].Label != second[i].Label))
+                    return false;
+            return true;
+        }
+
+        private void QueueSubtitleImport()
+        {
+            if (choosingSubtitle || player == null || source == null || state == null)
                 return;
-            var dialog = new OpenFileDialog
-            {
-                Title = "导入外挂字幕", Filter = "字幕文件 (*.srt;*.ass;*.ssa)|*.srt;*.ass;*.ssa",
-                CheckFileExists = true, InitialDirectory = Path.GetDirectoryName(source.FilePath)
-            };
             var selectedPlayer = player;
-            if (dialog.ShowDialog(mainWindow) != true || player != selectedPlayer)
-                return;
-            if (!IsSubtitle(dialog.FileName))
+            var selectedSource = source;
+            int generation = mediaGeneration;
+            long episodeRun = state.EpisodeRun;
+            Func<bool> stillCurrent = () => selectedPlayer == player && selectedSource == source &&
+                generation == mediaGeneration && state != null && state.EpisodeRun == episodeRun;
+            choosingSubtitle = true;
+            mainWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
-                subtitleError = "请选择 SRT、ASS 或 SSA 字幕文件。";
-                return;
-            }
-            if (!subtitleFiles.Exists(path => path.Equals(dialog.FileName, StringComparison.OrdinalIgnoreCase)))
-                subtitleFiles.Add(dialog.FileName);
-            SelectLocalSubtitle(dialog.FileName);
+                try
+                {
+                    if (!stillCurrent() || !morePanel.IsVisible || settingsFrom != subtitles)
+                        return;
+                    var dialog = new OpenFileDialog
+                    {
+                        Title = "导入外挂字幕", Filter = "字幕文件 (*.srt;*.ass;*.ssa)|*.srt;*.ass;*.ssa",
+                        CheckFileExists = true, InitialDirectory = Path.GetDirectoryName(selectedSource.FilePath)
+                    };
+                    if (dialog.ShowDialog(mainWindow) != true || !stillCurrent())
+                        return;
+                    if (!IsSubtitle(dialog.FileName))
+                    {
+                        subtitleError = "请选择 SRT、ASS 或 SSA 字幕文件。";
+                        return;
+                    }
+                    if (!subtitleFiles.Exists(path => path.Equals(dialog.FileName, StringComparison.OrdinalIgnoreCase)))
+                        subtitleFiles.Add(dialog.FileName);
+                    SelectLocalSubtitle(dialog.FileName);
+                }
+                finally { choosingSubtitle = false; }
+            }));
         }
 
         private int? embeddedSubtitle;
@@ -264,6 +313,8 @@ namespace TwinPlay
             if (!refreshSubtitleFrame)
                 return;
             refreshSubtitleFrame = false;
+            if (morePanel.IsVisible && settingsFrom == subtitles)
+                OpenSubtitleSettings();
             // VLC composites subtitles on decoded frames. Refresh the paused picture locally.
             if (!state.Playing && !atEnd)
                 SeekVlc(LocalPosition(state.PositionAt(now) + PersonalOffset, duration), now);

@@ -1,5 +1,7 @@
 # 跨两台电脑试用 TwinPlay 三种观看模式
 
+> 本页记录历史试用包。0.3.0 正式包解压后直接运行 TwinPlay.exe。[正式版安装与操作](../../README.md)
+
 1. 在两台电脑各准备一份相同版本的三模式候选包。把 `Start-PublicViewingTrial.cmd` 和 `Start-PublicViewingTrial.ps1` 放在包根目录。应用位于 `app/TwinPlay.exe`，VLC 位于 `app/libvlc/win-x64`。
 2. 从已验证的私有分发渠道在两台电脑放置同一份公网中转配置 `app/TwinPlay.relay.conf`。由客户端按现有规则验证 TLS。配置留在各自设备，提交与公开包中都不放这份文件。
 3. 在两台电脑各打开一次 `Start-PublicViewingTrial.cmd`。每次运行打开一个 TwinPlay 窗口，使用本包自己的 `public-trial-state`。当前包的窗口关掉后可再次启动。无需 Python 或 OpenSSL。

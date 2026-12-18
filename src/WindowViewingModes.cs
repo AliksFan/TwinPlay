@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 
 namespace TwinPlay
@@ -17,25 +18,33 @@ namespace TwinPlay
 
         private void AttachViewingModes()
         {
-            episodes.AttachCinema(EditCinema, () => player.SetState(playback, ViewingSource()));
+            episodes.AttachCinema(EditCinema, () => player.SetState(playback, ViewingSource()),
+                () => solo != null || host != null || guest != null && guest.SupportsCinemaUndo);
             Get<RadioButton>("RoomFreeMode").Checked += delegate { ChangeRoomMode(RoomMode.Free); };
             Get<RadioButton>("RoomCinemaMode").Checked += delegate { ChangeRoomMode(RoomMode.Cinema); };
             Get<RadioButton>("RoomShortMode").Checked += delegate { ChangeRoomMode(RoomMode.ShortVideo); };
+            Get<Button>("RoomModeButton").Click += delegate
+            {
+                var choices = Get<StackPanel>("HostModeSettings");
+                choices.Visibility = host != null && choices.Visibility != Visibility.Visible
+                    ? Visibility.Visible : Visibility.Collapsed;
+            };
+            Get<Button>("SoloModeButton").Click += delegate { OpenSoloModeMenu(); };
             AttachShortVideos();
         }
 
-        private RoomSettings ReadNewRoomSettings()
+        private static string ViewingModeName(RoomMode mode)
         {
-            var mode = Get<RadioButton>("CreateShortMode").IsChecked == true ? RoomMode.ShortVideo :
-                Get<RadioButton>("CreateCinemaMode").IsChecked == true ? RoomMode.Cinema : RoomMode.Free;
-            return new RoomSettings(mode, Get<CheckBox>("CreateDefaultControl").IsChecked == true);
+            return mode == RoomMode.Cinema ? "放映厅" : mode == RoomMode.ShortVideo ? "短视频" : "自由同看";
         }
 
         private void ChangeRoomMode(RoomMode mode)
         {
             if (updatingModeChoices || host == null || roomViewing == null)
                 return;
-            if (!host.SetRoomMode(mode, mode == RoomMode.Cinema ? episodes.CaptureCinemaSeed() : null))
+            if (host.SetRoomMode(mode, mode == RoomMode.Cinema ? episodes.CaptureCinemaSeed() : null))
+                Get<StackPanel>("HostModeSettings").Visibility = Visibility.Collapsed;
+            else
                 UpdateViewingModeControls();
         }
 
@@ -60,22 +69,34 @@ namespace TwinPlay
             viewingCanControl = canControl;
             UpdateViewingModeControls();
             if (!CanLeadShort)
-                CancelUnpublishedShort();
+                CancelShortInputs();
             else
                 ConsiderAutomaticShort();
             if (lostControl)
+            {
+                UpdateShortControls();
                 WithdrawShortPick();
+            }
             ConsiderShortReservation();
         }
 
         private void UpdateViewingModeControls()
         {
-            bool inRoom = roomViewing != null;
-            var mode = inRoom ? roomViewing.Mode : RoomMode.Free;
-            Get<StackPanel>("HostModeSettings").Visibility = host != null ? Visibility.Visible : Visibility.Collapsed;
+            var mode = roomViewing == null ? RoomMode.Free : roomViewing.Mode;
+            var modeName = ViewingModeName(mode);
+            var soloButton = Get<Button>("SoloModeButton");
+            soloButton.Visibility = solo != null ? Visibility.Visible : Visibility.Collapsed;
+            soloButton.Content = modeName + " ▾";
+            soloButton.ToolTip = "切换观看模式 · 当前为" + modeName;
+            AutomationProperties.SetName(soloButton, "观看模式：" + modeName);
+            if (solo == null && soloButton.ContextMenu != null)
+                soloButton.ContextMenu.IsOpen = false;
+            var modeButton = Get<Button>("RoomModeButton");
+            modeButton.Visibility = host != null ? Visibility.Visible : Visibility.Collapsed;
+            modeButton.Content = modeName + " ▾";
             Get<TextBlock>("RoomModeLabel").Visibility = host == null ? Visibility.Visible : Visibility.Collapsed;
-            Get<TextBlock>("RoomModeLabel").Text = mode == RoomMode.Cinema ? "放映厅" : mode == RoomMode.ShortVideo ? "短视频" : "自由同看";
-            Get<TextBlock>("RoomDefaultControl").Text = inRoom && roomViewing.DefaultCanControl ?
+            Get<TextBlock>("RoomModeLabel").Text = modeName;
+            Get<TextBlock>("RoomDefaultControl").Text = roomViewing != null && roomViewing.DefaultCanControl ?
                 "新成员默认有控制权" : "新成员默认跟随观看";
             updatingModeChoices = true;
             try
@@ -88,7 +109,6 @@ namespace TwinPlay
                 Get<RadioButton>("ShortAutoNext").IsChecked = active != null && active.EndBehavior == ShortEndBehavior.AutoAdvance;
             }
             finally { updatingModeChoices = false; }
-            Get<StackPanel>("ShortEndingOptions").Visibility = mode == RoomMode.ShortVideo ? Visibility.Visible : Visibility.Collapsed;
             UpdateShortControls();
         }
 
@@ -105,6 +125,18 @@ namespace TwinPlay
         {
             if (!viewingCanControl || roomViewing == null || roomViewing.Mode != RoomMode.Cinema)
                 return;
+            if (solo != null)
+            {
+                long entryId;
+                var result = solo.EditCinema(id, command, out entryId);
+                if (result == CinemaResult.Applied)
+                {
+                    RoomLog.Write("SOLO_CINEMA " + command.Action + " " + solo.Playback);
+                    SetPlaybackState(solo.Playback);
+                }
+                CompleteCinemaEdit(result, entryId, completed);
+                return;
+            }
             if (host != null)
             {
                 long entryId;

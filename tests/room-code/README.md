@@ -1,20 +1,27 @@
-# TwinPlay 0.2.0 房间号复验
+# TwinPlay 房间号与本地探针
 
-## 命令行探针
+## v0.3.0 命令行复验
 
-在 Windows PowerShell 中从仓库根目录运行。目录和 TLS 探针需要 Python 3.10+ 和 OpenSSL，必要时传入 `-Python` 和 `-OpenSsl`。探针只连接本机回环，使用临时证书、房间和数据库。
+以下命令在 Windows PowerShell 中运行。使用新输出目录。目录和 TLS 探针需要 Python 3.10+ 和 OpenSSL，可传入 `-Python`、`-OpenSsl`。探针使用本机回环、临时证书和空数据库。
 
 ~~~powershell
 & ./Build.ps1
-$app = './dist/TwinPlay-0.2.0'
+$app = './dist/TwinPlay-0.3.0'
+$exe = Join-Path $app 'TwinPlay.exe'
+& ./tests/room-ui/Test-RoomInvitation.ps1 -App $exe
+& ./tests/viewing-modes/Invoke-BilibiliShareLinkProbe.ps1 -Candidate $exe -OutputDirectory './dist/check-share'
+& ./tests/viewing-modes/Invoke-ShortChannelRotationProbe.ps1 -Candidate $exe -OutputDirectory './dist/check-rotation'
 & ./tests/relay31/Run-RoomCodeProbe.ps1 -OutputDirectory './dist/check-directory'
-& ./tests/room31-client/Run-DirectRouteProbe.ps1 -PackageDirectory $app -OutputDirectory './dist/check-route'
 & ./tests/relay30/Run-TransportProbe.ps1 -PackageDirectory $app -OutputDirectory './dist/check-relay'
 ~~~
 
-目录探针覆盖查号、恢复、撤销、限流、碰撞和目录关闭后的兼容性。直连探针覆盖候选校验、房间身份、TLS 超时与取消。TLS 中转探针覆盖双向传输、重登记与多房间隔离。[中转测试细节](../../relay/README.md)
+邀请和分享链接探针检查解析、歧义与链接边界，省略 `-PublicShortLink` 时分享链接探针使用合成重定向。来源轮换探针覆盖频道顺序、失效和回退。目录和 TLS 探针检查查号、重登记、隔离和传输。[中转测试细节](../../relay/README.md)
 
-## 隔离界面复验
+## v0.2.0 的隔离界面与实体网络用例
+
+下面保留协议 10 的发布复验入口。运行前请检出 [v0.2.0 源码](https://github.com/AliksFan/TwinPlay/tree/v0.2.0)，并使用 v0.2.0 的程序包。直连命令行探针为 `tests/room31-client/Run-DirectRouteProbe.ps1`。
+
+### 隔离界面复验
 
 用 Windows PowerShell 5.1 在交互式 Windows 会话运行，准备可用的 VLC x64、Python 3.10+、OpenSSL，以及支持 `drawtext` 的 FFmpeg。选用新的输出目录。用以下命令生成合成片源，或把 `FixtureDirectory` 设为已有的同名测试片源目录。下载的完整便携包可作为 `$app`，也可以使用构建目录并通过 `-VlcDirectory` 指定 VLC。
 
@@ -36,7 +43,7 @@ $openssl = (Get-Command openssl.exe -CommandType Application).Source
 
 `RoomCodeLocal` 启动独立房主与客机，覆盖首次导入、短线重连、权限和查号服务中断。可改用 `-Case RoomCodeEcsFirst` 核对先经云中转入房、直连切换和继续中转。也可用 `-Case RoomCodeBilibili` 并另选输出目录，复验匿名 B 站播放，需安装 WebView2 Evergreen Runtime 并能访问测试投稿。
 
-## 两台实体电脑的 Radmin 或云中转复验
+### 两台实体电脑的 Radmin 或云中转复验
 
 两台电脑准备同版程序、各自的测试清单和合成片源。在独立应用目录中放入同一个可信中转服务的配置，填写实际主机和端口。共享一个新的、仅测试双方可访问的空目录，用来传输房间号及测试结果。分别在两台电脑的 Windows PowerShell 中设置下面的变量。其中 `TP31_FILE_SIGNAL` 可填各自访问同一目录的路径，`TP31_EXPECTED_GUEST` 填客机的 `hostname`，两个端口变量均填写房主实际使用的直连测试端口。
 

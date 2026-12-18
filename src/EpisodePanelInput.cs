@@ -49,10 +49,11 @@ namespace TwinPlay
 
             episodeMenu = new ContextMenu
             {
-                PlacementTarget = list, FontSize = 13, Foreground = list.Foreground,
-                Background = (Brush)window.FindResource("Panel"),
-                BorderBrush = (Brush)window.FindResource("Line")
+                PlacementTarget = list
             };
+            CinemaControls.Apply(episodeMenu);
+            if (trackShortcutMenu != null)
+                trackShortcutMenu(episodeMenu);
             AutomationProperties.SetName(episodeMenu, "分集操作");
             moveUp = EpisodeCommand("MoveEpisodeUp", "上移", selected => MoveSelected(selected, selected[0] - 1));
             moveDown = EpisodeCommand("MoveEpisodeDown", "下移", selected => MoveSelected(selected, selected.Last() + 2));
@@ -85,7 +86,12 @@ namespace TwinPlay
                     episodeMenu.IsOpen = false;
                 }
             };
-            list.PreviewKeyDown += EpisodeKeyDown;
+            list.Loaded += delegate
+            {
+                var owner = Window.GetWindow(list);
+                owner.KeyDown -= EpisodeKeyDown;
+                owner.KeyDown += EpisodeKeyDown;
+            };
 
             scrollDrag = new DispatcherTimer(DispatcherPriority.Input, list.Dispatcher)
             {
@@ -139,20 +145,33 @@ namespace TwinPlay
 
         private void UpdateEpisodeMenu()
         {
-            var selected = SelectedIndices();
             UpdatePlaylistActions();
             if (!episodeMenu.IsOpen)
                 return;
+            UpdateEpisodeMenuItems();
+        }
+
+        private void UpdateEpisodeMenuItems()
+        {
+            var selected = SelectedIndices();
             switchEpisode.Header = inRoom ? "全房切集" : "切换分集";
-            foreach (MenuItem item in episodeMenu.Items)
-                item.IsEnabled = CanExecuteEpisodeCommand(item, selected);
             foreach (MenuItem item in replaceEpisode.Items)
-                item.IsEnabled = CanExecuteEpisodeCommand(item, selected);
+                UpdateEpisodeMenuItem(item, selected);
+            foreach (MenuItem item in episodeMenu.Items)
+                UpdateEpisodeMenuItem(item, selected);
+        }
+
+        private void UpdateEpisodeMenuItem(MenuItem item, int[] selected)
+        {
+            item.IsEnabled = CanExecuteEpisodeCommand(item, selected);
+            item.Visibility = item.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void EpisodeKeyDown(object sender, KeyEventArgs args)
         {
-            if (args.Key == Key.Delete && list.IsKeyboardFocusWithin)
+            if (!list.IsVisible || list.SelectedIndex < 0 || ViewerFocus.IsEditor(args.OriginalSource as DependencyObject))
+                return;
+            if (args.Key == Key.Delete && Keyboard.Modifiers == ModifierKeys.None)
             {
                 EndEpisodeGesture();
                 ClearSelected(SelectedIndices());
@@ -160,10 +179,7 @@ namespace TwinPlay
             }
             else if (args.Key == Key.Apps || (args.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift))
             {
-                var row = RowIndex(Keyboard.FocusedElement as DependencyObject);
-                if (list.SelectedItems.Count == 0 && row >= 0)
-                    SelectIndices(new[] { row });
-                var anchor = row >= 0 ? list.ItemContainerGenerator.ContainerFromIndex(row) as UIElement : null;
+                var anchor = list.ItemContainerGenerator.ContainerFromIndex(list.SelectedIndex) as UIElement;
                 OpenEpisodeMenu(PlacementMode.Bottom, anchor ?? list);
                 args.Handled = true;
             }
@@ -173,9 +189,44 @@ namespace TwinPlay
         {
             if (list.SelectedItems.Count == 0)
                 return;
+            UpdateEpisodeMenuItems();
+            if (!episodeMenu.Items.Cast<MenuItem>().Any(item => item.IsEnabled))
+                return;
             episodeMenu.Placement = placement;
             episodeMenu.PlacementTarget = target;
             episodeMenu.IsOpen = true;
+        }
+
+        private void OnEpisodeRowAction(object sender, RoutedEventArgs args)
+        {
+            var button = args.OriginalSource as Button;
+            var row = button == null ? null : button.DataContext as EpisodeRow;
+            if (row == null)
+                return;
+            if (button.Name == "PlayEpisodeRow")
+                SwitchSelected(new[] { row.Index });
+            else if (button.Name == "FillEpisodeRow")
+            {
+                int slot = row.Index + 1;
+                if (row.FillAction == "重新定位" || InCinema && Cinema.At(slot).Source.Kind == EpisodeKind.Local && !canControl)
+                    ChooseVideos(slot);
+                else
+                    ShowEpisodeChoices(button, EpisodeChoice("FillRowLocal", "为第 " + slot + " 格选择本地视频", () => ChooseVideos(slot)),
+                        EpisodeChoice("FillRowBilibili", "补 B 站视频到第 " + slot + " 格",
+                            () => ChooseBilibili(slot, BilibiliTarget.SelectedSlot)));
+            }
+        }
+
+        private static bool IsEpisodeActionSource(DependencyObject element)
+        {
+            for (var current = element; current is Visual; current = VisualTreeHelper.GetParent(current))
+            {
+                if (current is Button)
+                    return true;
+                if (current is ListBoxItem)
+                    break;
+            }
+            return false;
         }
 
         private int RowIndex(DependencyObject element)
@@ -214,17 +265,15 @@ namespace TwinPlay
             if (gesture != null || (button != MouseButton.Left && button != MouseButton.Right) || !ReadViewport())
                 return;
 
-            int index = RowIndex(args.OriginalSource as DependencyObject);
+            var origin = args.OriginalSource as DependencyObject;
+            if (button == MouseButton.Left && IsEpisodeActionSource(origin))
+                return;
+            int index = RowIndex(origin);
             Point point = args.GetPosition(viewport);
             if ((button == MouseButton.Left && index < 0) || !new Rect(viewport.RenderSize).Contains(point))
                 return;
 
             episodeMenu.IsOpen = false;
-            var container = index >= 0 ? list.ItemContainerGenerator.ContainerFromIndex(index) as ListBoxItem : null;
-            if (container != null)
-                container.Focus();
-            else
-                list.Focus();
             var selected = SelectedIndices();
             var modifiers = Keyboard.Modifiers;
             if (!list.CaptureMouse())

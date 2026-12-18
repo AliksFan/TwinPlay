@@ -44,6 +44,28 @@ namespace TwinPlay
 
         public bool Contains(ShortSource source) { return selected.Contains(source); }
 
+        public static ShortPlatform? RequiredAccount(ShortSource source)
+        {
+            switch (source)
+            {
+                case ShortSource.BilibiliRecommended: return ShortPlatform.Bilibili;
+                case ShortSource.DouyinRecommended:
+                case ShortSource.DouyinFollowing: return ShortPlatform.Douyin;
+                default: return null;
+            }
+        }
+
+        public bool ClearRestricted(ShortPlatform platform)
+        {
+            if (!selected.Any(source => RequiredAccount(source) == platform))
+                return true;
+            if (next.HasValue && RequiredAccount(next.Value) == platform)
+                next = Rotation().Where(source => RequiredAccount(source) != platform)
+                    .Select(source => (ShortSource?)source).FirstOrDefault();
+            selected.RemoveAll(source => RequiredAccount(source) == platform);
+            return Save();
+        }
+
         public bool Set(ShortSource source, bool enabled)
         {
             if (enabled && !selected.Contains(source))

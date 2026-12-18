@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
@@ -28,7 +27,7 @@ namespace TwinPlay
             };
             AutomationProperties.SetName(close, "关闭" + name);
             AutomationProperties.SetAutomationId(close, closeId);
-            close.Click += delegate { CloseViewingFlyout(restoreFocus: true); };
+            close.Click += delegate { CloseViewingFlyout(); };
             var header = new DockPanel { LastChildFill = showTitle };
             DockPanel.SetDock(close, Dock.Right);
             header.Children.Add(close);
@@ -50,7 +49,7 @@ namespace TwinPlay
         {
             if (viewingFlyoutAnchor == anchor)
             {
-                CloseViewingFlyout(restoreFocus: true);
+                CloseViewingFlyout();
                 return false;
             }
             DismissPanels();
@@ -59,20 +58,16 @@ namespace TwinPlay
             Find<ContentControl>("ViewingFlyoutContent").Content = panel;
             AutomationProperties.SetName(ViewingFlyout, AutomationProperties.GetName(panel));
             ViewingFlyout.Visibility = Visibility.Visible;
-            panel.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
             return true;
         }
 
-        public void CloseViewingFlyout(Button anchor = null, bool restoreFocus = false)
+        public void CloseViewingFlyout(Button anchor = null)
         {
             if (viewingFlyoutAnchor == null || anchor != null && viewingFlyoutAnchor != anchor)
                 return;
-            var previous = viewingFlyoutAnchor;
             viewingFlyoutAnchor = null;
             ViewingFlyout.Visibility = Visibility.Collapsed;
             Find<ContentControl>("ViewingFlyoutContent").Content = null;
-            if (restoreFocus && previous.IsVisible)
-                previous.Focus();
         }
     }
 }

@@ -117,6 +117,32 @@ namespace TwinPlay
             UpdateFrame();
         }
 
+        public bool FitVideo(double aspect)
+        {
+            NativeRect current;
+            var monitor = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            if (Fullscreen || window.WindowState != WindowState.Normal || handle == IntPtr.Zero ||
+                !GetWindowRect(handle, out current) || !GetMonitorInfo(MonitorFromWindow(handle, 2), ref monitor))
+                return false;
+
+            var work = monitor.Work;
+            int availableWidth = work.Right - work.Left, availableHeight = work.Bottom - work.Top;
+            var dpi = VisualTreeHelper.GetDpi(window);
+            int minWidth = Math.Min(availableWidth, (int)Math.Ceiling(window.MinWidth * dpi.DpiScaleX));
+            int minHeight = Math.Min(availableHeight, (int)Math.Ceiling(window.MinHeight * dpi.DpiScaleY));
+
+            // Fit near the current size, expanding only as needed to satisfy the minimum dimensions.
+            double preferredHeight = Math.Min(current.Bottom - current.Top, (current.Right - current.Left) / aspect);
+            double minimumVideoHeight = Math.Max(minHeight, minWidth / aspect);
+            double availableVideoHeight = Math.Min(availableHeight, availableWidth / aspect);
+            double videoHeight = Math.Min(availableVideoHeight, Math.Max(preferredHeight, minimumVideoHeight));
+            int width = Math.Max(minWidth, (int)Math.Round(videoHeight * aspect));
+            int height = Math.Max(minHeight, (int)Math.Round(videoHeight));
+            int x = Math.Max(work.Left, Math.Min(work.Right - width, (current.Left + current.Right - width) / 2));
+            int y = Math.Max(work.Top, Math.Min(work.Bottom - height, (current.Top + current.Bottom - height) / 2));
+            return SetWindowPos(handle, IntPtr.Zero, x, y, width, height, 0x0014); // SWP_NOACTIVATE | SWP_NOZORDER
+        }
+
         public void BeginCaptionDrag(MouseButtonEventArgs args)
         {
             var position = args.GetPosition(overlaySurface);
@@ -185,6 +211,23 @@ namespace TwinPlay
                 // The overlay owns the hit point, while the shell sizes the actual player window.
                 handled = true;
                 return SendMessage(handle, 0x00A1, wParam, lParam);
+            }
+            if (message == 0x0020) // WM_SETCURSOR
+            {
+                // Native WPF resize cursors belong to the owner. The layered overlay has its own HWND.
+                int hitCode = unchecked((short)lParam.ToInt64());
+                int cursorId;
+                switch (hitCode)
+                {
+                    case 10: case 11: cursorId = 32644; break; // IDC_SIZEWE
+                    case 12: case 15: cursorId = 32645; break; // IDC_SIZENS
+                    case 13: case 17: cursorId = 32642; break; // IDC_SIZENWSE
+                    case 14: case 16: cursorId = 32643; break; // IDC_SIZENESW
+                    default: return IntPtr.Zero;
+                }
+                SetCursor(LoadCursor(IntPtr.Zero, new IntPtr(cursorId)));
+                handled = true;
+                return new IntPtr(1);
             }
             if (message != 0x0084) // WM_NCHITTEST
                 return IntPtr.Zero;
@@ -261,6 +304,20 @@ namespace TwinPlay
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetCursor(IntPtr cursor);
+
+        [DllImport("user32.dll", EntryPoint = "LoadCursorW")]
+        private static extern IntPtr LoadCursor(IntPtr instance, IntPtr cursorId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowRect(IntPtr window, out NativeRect bounds);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);

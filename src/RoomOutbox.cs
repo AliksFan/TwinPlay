@@ -10,6 +10,8 @@ namespace TwinPlay
         private readonly Queue<byte[]> controls = new Queue<byte[]>();
         private readonly Queue<byte[][]> images = new Queue<byte[][]>();
         private readonly Queue<byte[]> chatRequests = new Queue<byte[]>();
+        private byte[] latestPlaybackHealth;
+        private double playbackHealthQueuedAt;
         private RoomChatHistory chatHistory;
         private int chatCursor;
         private byte[][] frame;
@@ -28,6 +30,19 @@ namespace TwinPlay
                 if (controls.Count == 32)
                     return false;
                 controls.Enqueue(packet);
+                Monitor.Pulse(gate);
+                return true;
+            }
+        }
+
+        public bool QueuePlaybackHealth(byte[] packet)
+        {
+            lock (gate)
+            {
+                if (completed)
+                    return false;
+                latestPlaybackHealth = packet;
+                playbackHealthQueuedAt = PlaybackState.Now;
                 Monitor.Pulse(gate);
                 return true;
             }
@@ -94,6 +109,13 @@ namespace TwinPlay
                         return controls.Dequeue();
                     if (completed)
                         return null;
+                    if (latestPlaybackHealth != null)
+                    {
+                        var update = latestPlaybackHealth;
+                        latestPlaybackHealth = null;
+                        if (PlaybackState.Now - playbackHealthQueuedAt <= PlaybackHealthSnapshot.ReportSeconds)
+                            return update;
+                    }
                     if (chatRequests.Count > 0)
                         return chatRequests.Dequeue();
                     var chat = chatHistory == null ? null : chatHistory.At(chatCursor);
@@ -132,6 +154,7 @@ namespace TwinPlay
             lock (gate)
             {
                 completed = true;
+                latestPlaybackHealth = null;
                 frame = null;
                 images.Clear();
                 chatRequests.Clear();

@@ -14,6 +14,7 @@ namespace TwinPlay
         private readonly Action<Guid> cancel;
         private readonly Action<string, bool> feedback;
         private readonly Button open;
+        private readonly TextBlock openReason;
         private bool inRoom;
         private bool guest;
         private AlignmentSource hostSource;
@@ -28,6 +29,7 @@ namespace TwinPlay
             this.cancel = cancel;
             this.feedback = feedback;
             open = (Button)owner.FindName("AlignFrames");
+            openReason = (TextBlock)owner.FindName("AlignFramesReason");
             open.Click += delegate { Open(); };
             player.AlignmentChanged += LocalSourceChanged;
             UpdateButton();
@@ -80,6 +82,10 @@ namespace TwinPlay
         private void UpdateButton()
         {
             string reason = UnavailableReason();
+            open.IsEnabled = reason == null;
+            open.Visibility = open.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            openReason.Text = inRoom && guest && player.ManualOffsetUnavailable == null ? reason ?? "" : "";
+            openReason.Visibility = openReason.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             open.ToolTip = reason ?? "用房主画面校准本机当前集的个人偏移。";
             AutomationProperties.SetHelpText(open, (string)open.ToolTip);
         }
@@ -92,6 +98,9 @@ namespace TwinPlay
                 return "房主提供参考画面，客机可在自己的窗口发起对照。";
             var state = player.AlignmentState;
             var identity = player.AlignmentIdentity;
+            var localReason = player.ManualOffsetUnavailable;
+            if (localReason != null)
+                return localReason;
             if (state == null || identity == null || identity.Id == Guid.Empty)
                 return "请先打开本机当前集的视频。";
             if (hostSource == null || !hostSource.Matches(state) || hostSource.Id == Guid.Empty)

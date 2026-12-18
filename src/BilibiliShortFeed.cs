@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -20,12 +21,14 @@ namespace TwinPlay
         public BilibiliFeedStatus Status { get; private set; }
         public EpisodeSource Source { get; private set; }
         public string Message { get; private set; }
+        public string CoverUrl { get; private set; }
 
-        internal BilibiliFeedResult(BilibiliFeedStatus status, string message, EpisodeSource source = null)
+        internal BilibiliFeedResult(BilibiliFeedStatus status, string message, EpisodeSource source = null, string coverUrl = null)
         {
             Status = status;
             Message = message;
             Source = source;
+            CoverUrl = coverUrl;
         }
     }
 
@@ -63,7 +66,7 @@ namespace TwinPlay
         }
 
         public async Task<BilibiliFeedResult> NextAsync(string channel, EpisodeSource current, CancellationToken cancellationToken,
-            bool consume = true)
+            bool consume = true, string[] recentUrls = null, bool refresh = false)
         {
             mount.Dispatcher.VerifyAccess();
             cancellationToken.ThrowIfCancellationRequested();
@@ -78,7 +81,7 @@ namespace TwinPlay
                 using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(request.Token))
                 {
                     deadline.CancelAfter(TimeSpan.FromSeconds(27));
-                    try { return await ReadNextAsync(current, deadline.Token, consume); }
+                    try { return await ReadNextAsync(current, deadline.Token, consume, recentUrls ?? new string[0], refresh); }
                     catch (OperationCanceledException)
                     {
                         ClosePage();
@@ -101,7 +104,8 @@ namespace TwinPlay
 
         public void Commit(EpisodeSource source) { seen.Add(source.Url); }
 
-        private async Task<BilibiliFeedResult> ReadNextAsync(EpisodeSource current, CancellationToken token, bool consume)
+        private async Task<BilibiliFeedResult> ReadNextAsync(EpisodeSource current, CancellationToken token, bool consume,
+            string[] recentUrls, bool refresh)
         {
             var identity = await account.ReadAsync();
             token.ThrowIfCancellationRequested();
@@ -125,7 +129,9 @@ namespace TwinPlay
             }
             if (consume && current != null && current.IsWeb && !current.IsBangumi && EpisodeSource.IsBvid(current.Bvid))
                 seen.Add(current.Url);
-            if (view == null && !await OpenPageAsync(token))
+            if (refresh)
+                ClosePage();
+            if (view == null && !await OpenPageAsync(token, refresh))
             {
                 ClosePage();
                 return Unavailable();
@@ -133,6 +139,7 @@ namespace TwinPlay
 
             var core = view.CoreWebView2;
             bool foundFeed = false;
+            bool repeated = false;
             for (int attempt = 0; attempt < 13; attempt++)
             {
                 if (core.Source != HomeUrl)
@@ -147,19 +154,26 @@ namespace TwinPlay
                     foundFeed = false;
                     break;
                 }
-                foundFeed |= page.Cards != null && page.Cards.Length > 0;
+                foundFeed |= page.FeedPresent;
                 foreach (var card in page.Cards ?? new FeedCard[0])
                 {
                     EpisodeSource source;
                     if (card == null || !EpisodeSource.TryBilibili(card.Url, out source) || source.IsBangumi)
                         continue;
                     token.ThrowIfCancellationRequested();
+                    if (recentUrls.Contains(source.Url))
+                    {
+                        if (!repeated)
+                            RoomLog.Write("SHORT_FEED_SKIP_RECENT channel=BilibiliRecommended count=" + recentUrls.Length);
+                        repeated = true;
+                        continue;
+                    }
                     if ((current == null || source.Url != current.Url) && !seen.Contains(source.Url))
                     {
                         if (consume)
                             Commit(source);
                         return new BilibiliFeedResult(BilibiliFeedStatus.Ready, null,
-                            new EpisodeSource(source.Bvid, source.Part, 0, card.Title));
+                            new EpisodeSource(source.Bvid, source.Part, 0, card.Title), card.CoverUrl);
                     }
                 }
                 if (attempt == 1 || attempt == 5 || attempt == 9)
@@ -167,19 +181,22 @@ namespace TwinPlay
                 await Task.Delay(600, token);
             }
             if (foundFeed)
-                return new BilibiliFeedResult(BilibiliFeedStatus.Empty, "B 站推荐暂时没有新的可定位投稿。");
+                return new BilibiliFeedResult(BilibiliFeedStatus.Empty, repeated ? "B 站暂未提供不同于最近已播作品的推荐。" :
+                    "B 站推荐暂时没有新的可定位投稿。");
             ClosePage();
             return Unavailable();
         }
 
-        private async Task<bool> OpenPageAsync(CancellationToken token)
+        private async Task<bool> OpenPageAsync(CancellationToken token, bool refresh)
         {
             var opened = new WebView2 { Width = 1250, Height = 800, Focusable = false, IsHitTestVisible = false };
             view = opened;
             surface.Children.Add(opened);
             mount.Children.Add(surface);
+            var profile = PlatformWebProfiles.Current(true);
             var environment = await BeforeCancellation(BilibiliBrowser.GetEnvironmentAsync(), token);
-            try { await BeforeCancellation(opened.EnsureCoreWebView2Async(environment), token); }
+            try { await BeforeCancellation(opened.EnsureCoreWebView2Async(environment,
+                PlatformWebProfiles.Options(environment, profile)), token); }
             catch
             {
                 if (!token.IsCancellationRequested)
@@ -213,7 +230,10 @@ namespace TwinPlay
             core.NavigationCompleted += complete;
             try
             {
-                core.Navigate(HomeUrl);
+                if (refresh)
+                    core.NavigateWithWebResourceRequest(environment.CreateWebResourceRequest(HomeUrl, "GET", null, "Cache-Control: no-cache"));
+                else
+                    core.Navigate(HomeUrl);
                 return await BeforeCancellation(loaded.Task, token);
             }
             finally
@@ -271,6 +291,12 @@ namespace TwinPlay
             ClearFeed();
         }
 
+        public void SuspendPage()
+        {
+            mount.Dispatcher.VerifyAccess();
+            ClosePage();
+        }
+
         private void ClearFeed()
         {
             accountKey = null;
@@ -302,6 +328,7 @@ namespace TwinPlay
         private sealed class FeedPage
         {
             public bool Blocked { get; set; }
+        public bool FeedPresent { get; set; }
             public FeedCard[] Cards { get; set; }
         }
 
@@ -309,6 +336,7 @@ namespace TwinPlay
         {
             public string Url { get; set; }
             public string Title { get; set; }
+            public string CoverUrl { get; set; }
         }
     }
 }

@@ -11,6 +11,15 @@ namespace TwinPlay
         private CinemaPlaylist cinema;
         private long lastCinemaEntryId;
         private bool cinemaFinished;
+        private CinemaPlaylist previousCinemaLayout;
+        private Guid cinemaLayoutEditor;
+        private long cinemaLayoutEpisodeRun;
+
+        private void InvalidateCinemaEditor(Guid id)
+        {
+            if (cinemaLayoutEditor == id)
+                previousCinemaLayout = null;
+        }
 
         private bool IsPresent(Guid id)
         {
@@ -31,10 +40,14 @@ namespace TwinPlay
                     shortVideo));
         }
 
-        public bool SetMode(RoomMode next, EpisodePlaylist cinemaSeed = null)
+        public RoomMode LongMode { get { return mode == RoomMode.ShortVideo ? savedLongMode : mode; } }
+        public PlaybackState LongPlayback { get { return mode == RoomMode.ShortVideo ? savedLongPlayback : Playback; } }
+
+        public bool SetMode(RoomMode next, EpisodePlaylist cinemaSeed = null, PlaybackState restoreFree = null)
         {
             if (next == mode || next < RoomMode.Free || next > RoomMode.ShortVideo)
                 return false;
+            previousCinemaLayout = null;
             var current = Playback;
             double now = PlaybackState.Now;
             if (next == RoomMode.ShortVideo)
@@ -48,8 +61,8 @@ namespace TwinPlay
             else
             {
                 bool returning = mode == RoomMode.ShortVideo;
-                var longPlayback = returning ? savedLongPlayback : current;
-                double position = returning ? longPlayback.Position : longPlayback.PositionAt(now);
+                var longPlayback = restoreFree ?? LongPlayback;
+                double position = returning || restoreFree != null ? longPlayback.Position : longPlayback.PositionAt(now);
                 var previousLongMode = returning ? savedLongMode : mode;
                 if (next == RoomMode.Cinema && previousLongMode == RoomMode.Free)
                     cinema = CinemaPlaylist.FromPlaylist(cinemaSeed ?? playlists[HostId], ref lastCinemaEntryId,
@@ -57,6 +70,7 @@ namespace TwinPlay
                 cinemaFinished = returning && next == savedLongMode && savedCinemaFinished;
                 if (returning)
                 {
+                    savedShortPlayback = shortVideo.Work == null ? null : current.SnapshotAt(now);
                     shortReservations.Clear();
                     shortReservationSnapshot = null;
                     shortVideo = new ShortVideoState(shortVideo.EndBehavior);
@@ -82,7 +96,9 @@ namespace TwinPlay
                 return CinemaResult.Unavailable;
 
             if (command.Action == CinemaAction.Layout)
-                return EditCinemaLayout(command, out assignedEntryId);
+                return EditCinemaLayout(id, command, out assignedEntryId);
+            if (command.Action == CinemaAction.UndoLayout)
+                return UndoCinemaLayout(id, command);
 
             var current = Playback;
             long currentId = current.Viewing.CurrentCinemaEntryId;
@@ -143,7 +159,7 @@ namespace TwinPlay
             return CinemaResult.Applied;
         }
 
-        private CinemaResult EditCinemaLayout(CinemaCommand command, out long firstNewId)
+        private CinemaResult EditCinemaLayout(Guid id, CinemaCommand command, out long firstNewId)
         {
             firstNewId = 0;
             if (command.ExpectedVersion != cinema.Version)
@@ -161,6 +177,30 @@ namespace TwinPlay
             var updated = cinema.ApplyLayout(command.Entries, ref lastCinemaEntryId, out firstNewId);
             if (updated == null)
                 return CinemaResult.Stale;
+            previousCinemaLayout = cinema;
+            cinemaLayoutEditor = id;
+            InstallCinemaLayout(updated, current, currentId, removesCurrent);
+            cinemaLayoutEpisodeRun = Playback.EpisodeRun;
+            return CinemaResult.Applied;
+        }
+
+        private CinemaResult UndoCinemaLayout(Guid id, CinemaCommand command)
+        {
+            var current = Playback;
+            if (previousCinemaLayout == null || cinemaLayoutEditor != id || command.ExpectedVersion != cinema.Version ||
+                previousCinemaLayout.Version + 1 != cinema.Version || command.ConfirmedEpisodeRun != current.EpisodeRun ||
+                cinemaLayoutEpisodeRun != current.EpisodeRun)
+                return CinemaResult.Stale;
+
+            long currentId = current.Viewing.CurrentCinemaEntryId;
+            var restored = cinema.RestoreLayout(previousCinemaLayout, ref lastCinemaEntryId);
+            previousCinemaLayout = null;
+            InstallCinemaLayout(restored, current, currentId, currentId != 0 && restored.SlotOf(currentId) == 0);
+            return CinemaResult.Applied;
+        }
+
+        private void InstallCinemaLayout(CinemaPlaylist updated, PlaybackState current, long currentId, bool removesCurrent)
+        {
             cinema = updated;
             if (removesCurrent)
             {
@@ -178,7 +218,6 @@ namespace TwinPlay
                     current.AutoAdvance, slot, current.Rate, current.SkipIntroSeconds, viewing: current.Viewing));
                 RefreshViewing();
             }
-            return CinemaResult.Applied;
         }
 
         private bool ReportCinemaEnd(Guid id, long timeline)

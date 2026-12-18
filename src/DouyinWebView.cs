@@ -27,6 +27,7 @@ namespace TwinPlay
         private readonly Func<Uri, bool> allowed;
         private readonly bool suppressPlayback, openOfficialLinks;
         private readonly Action<string> mediaInput;
+        private readonly string accountProfile;
         private CoreWebView2 core;
         private Task initialization;
         private TaskCompletionSource<bool> attached;
@@ -43,19 +44,27 @@ namespace TwinPlay
         public Uri Address { get; private set; }
         public bool IsLoading { get { return navigating; } }
         public int SourceStamp { get { return !disposed && !navigating && Error == null ? sourceRevision : 0; } }
+        public event Action<int> ShortcutInput;
 
         public DouyinWebView(string name, Func<Uri, bool> allowed, bool suppressPlayback = false,
-            bool openOfficialLinks = false, Action<string> mediaInput = null)
+            bool openOfficialLinks = false, Action<string> mediaInput = null, string accountProfile = null)
         {
             this.allowed = allowed;
             this.suppressPlayback = suppressPlayback;
             this.openOfficialLinks = openOfficialLinks;
             this.mediaInput = mediaInput;
+            this.accountProfile = accountProfile;
+            view.CoreWebView2InitializationCompleted += (sender, args) =>
+            {
+                if (args.IsSuccess && !disposed)
+                    view.CoreWebView2.IsMuted = true;
+            };
             view.DefaultBackgroundColor = System.Drawing.Color.FromArgb(8, 9, 10);
+            WebViewerInput.EnableIme(view);
             AutomationProperties.SetName(view, name);
         }
 
-        public async Task<bool> NavigateAsync(string address)
+        public async Task<bool> NavigateAsync(string address, bool refresh = false)
         {
             if (disposed)
                 return false;
@@ -73,7 +82,10 @@ namespace TwinPlay
                 if (disposed || revision != generation)
                     return false;
                 core.IsMuted = true;
-                core.Navigate(address);
+                if (refresh)
+                    core.NavigateWithWebResourceRequest(core.Environment.CreateWebResourceRequest(address, "GET", null, "Cache-Control: no-cache"));
+                else
+                    core.Navigate(address);
                 return true;
             }
             catch (Exception error)
@@ -105,15 +117,14 @@ namespace TwinPlay
             }
             if (disposed)
                 return;
-            var dedicatedPath = Environment.GetEnvironmentVariable("TWINPLAY_DOUYIN_WEBVIEW_DATA");
-            var shared = string.IsNullOrWhiteSpace(dedicatedPath);
-            var environment = await (shared ? BilibiliBrowser.GetEnvironmentAsync() : GetDedicatedEnvironmentAsync(dedicatedPath));
+            var profile = accountProfile ?? PlatformWebProfiles.Current(false);
+            var environment = await GetAccountEnvironmentAsync();
             if (disposed)
                 return;
-            try { await view.EnsureCoreWebView2Async(environment); }
+            try { await view.EnsureCoreWebView2Async(environment, PlatformWebProfiles.Options(environment, profile)); }
             catch
             {
-                if (shared)
+                if (string.IsNullOrWhiteSpace(PlatformWebProfiles.DouyinOverride))
                     BilibiliBrowser.DiscardEnvironment(environment);
                 else if (dedicatedEnvironment != null && dedicatedEnvironment.Status == TaskStatus.RanToCompletion &&
                     dedicatedEnvironment.Result == environment)
@@ -127,15 +138,27 @@ namespace TwinPlay
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
-            core.Settings.IsWebMessageEnabled = mediaInput != null;
-            if (mediaInput != null)
+            core.Settings.IsWebMessageEnabled = mediaInput != null || ShortcutInput != null;
+            if (core.Settings.IsWebMessageEnabled)
             {
                 core.WebMessageReceived += delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args)
                 {
-                    if (!disposed && !navigating && IsAllowed(args.Source) && args.WebMessageAsJson == "\"closeWorkSocial\"")
+                    if (disposed || navigating || !IsAllowed(args.Source))
+                        return;
+                    var message = args.WebMessageAsJson;
+                    int key;
+                    string social;
+                    if (mediaInput != null && WorkSocialState.TryInput(args, out social))
+                        mediaInput(social);
+                    else if (ShortcutInput != null && WebViewerInput.TryShortcut(message, out key))
+                        ShortcutInput(key);
+                    else if (mediaInput != null && message == "\"closeWorkSocial\"")
                         mediaInput("closeWorkSocial");
                 };
             }
+            await WebViewerInput.InstallAsync(core, playerKeys: ShortcutInput != null);
+            if (disposed)
+                return;
             if (suppressPlayback)
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
                     "if (top === window && location.origin === 'https://www.douyin.com') " +
@@ -172,6 +195,8 @@ namespace TwinPlay
                     view.Dispatcher.BeginInvoke(new Action(async () => await NavigateAsync(address)));
                 }
             };
+            if (!openOfficialLinks)
+                core.LaunchingExternalUriScheme += (sender, args) => args.Cancel = true;
             core.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs args)
             {
                 args.State = CoreWebView2PermissionState.Deny;
@@ -188,13 +213,19 @@ namespace TwinPlay
             };
         }
 
+        internal static Task<CoreWebView2Environment> GetAccountEnvironmentAsync()
+        {
+            var path = PlatformWebProfiles.DouyinOverride;
+            return string.IsNullOrWhiteSpace(path) ? BilibiliBrowser.GetEnvironmentAsync() : GetDedicatedEnvironmentAsync(path);
+        }
+
         private static async Task<CoreWebView2Environment> GetDedicatedEnvironmentAsync(string path)
         {
             if (dedicatedEnvironment == null)
             {
                 path = Path.GetFullPath(path);
                 Directory.CreateDirectory(path);
-                dedicatedEnvironment = CoreWebView2Environment.CreateAsync(null, path,
+                dedicatedEnvironment = CoreWebView2Environment.CreateAsync(PlatformWebProfiles.BrowserExecutableFolder, path,
                     new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required"));
             }
             var pending = dedicatedEnvironment;
@@ -215,6 +246,11 @@ namespace TwinPlay
 
         private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs args)
         {
+            if (!openOfficialLinks && args.IsUserInitiated && pendingAddress == null)
+            {
+                args.Cancel = true;
+                return;
+            }
             if (pendingAddress != null)
             {
                 if (args.IsRedirected || !string.Equals(pendingAddress, args.Uri, StringComparison.Ordinal))
@@ -236,6 +272,9 @@ namespace TwinPlay
                 return;
             }
             core.IsMuted = true;
+            // A full reload can keep the same URL without a SourceChanged event.
+            if (navigation != args.NavigationId)
+                sourceRevision++;
             navigation = args.NavigationId;
             navigating = true;
             Error = null;

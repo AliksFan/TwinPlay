@@ -1,37 +1,54 @@
 # TwinPlay
 
-TwinPlay 是 Windows 桌面播放器，支持单独观看本地视频和 B 站视频，也能通过房间号和朋友一起观看。房间同步集号、播放状态和进度。本地视频留在各自电脑上。
-
-当前正式版为 `0.2.0`。联机时建议房主和客机均升级到 0.2.0，以使用房间聊天和新的线路状态。
+TwinPlay 是 Windows 桌面播放器。可以单独观看本地视频、B 站正片和 B 站或抖音短视频，也可以用房间号和朋友同步播放。房间同步播放状态、进度和当前内容，本地视频文件留在各自的电脑上。
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/AliksFan/TwinPlay/releases/tag/v0.2.0) 下载完整便携包 `TwinPlay-0.2.0.zip`，解压到新目录后运行 `TwinPlay.exe`。需要 Windows 10 或 11 x64 和 .NET Framework 4.8。完整包包含 VLC 3.0.24 x64。B 站播放需要 Microsoft Edge WebView2 Evergreen Runtime，账号登录和观看权益由 B 站提供。[WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/)
+需要 Windows 10 或 11 x64 和 .NET Framework 4.8。从 [GitHub Releases](https://github.com/AliksFan/TwinPlay/releases/tag/v0.3.0) 下载一个 ZIP，解压到新目录，再运行其中的 `TwinPlay.exe`。
 
-## 使用房间号
+| ZIP | 运行库 |
+| --- | --- |
+| `TwinPlay-0.3.0.zip`（推荐） | 内含 VLC 3.0.24 x64。网页视频与公网直连使用系统的 WebView2 Evergreen Runtime。[微软下载页](https://developer.microsoft.com/microsoft-edge/webview2/) |
+| `TwinPlay-0.3.0-portable.zip` | 内含同款 VLC 和固定版 WebView2 159.0.4402.55。[第三方告示](ThirdPartyNotices.txt) |
 
-1. 房主和客机都要能访问同一个可信的中转服务。自托管时建议将中转一并升级到 0.2.0。先在各自的 `TwinPlay.exe` 同目录保存 `TwinPlay.relay.conf`，填入该服务的主机、端口和所需证书配置。可自建服务或使用可信运营者提供的实例。[配置和部署说明](relay/README.md) · [配置示例](relay/TwinPlay.relay.conf.example)
-2. 从「房间」面板选择「创建房间」，将 8 位房间号发给朋友。朋友在同一面板填号并选择「加入房间」。
-3. 客机先通过云中转入房，再在后台按同机、局域网、Radmin VPN 和公网直连顺序尝试可用线路。每次入房最多尝试两轮，找到可用直连后仅切换该成员。成员区显示最近确认线路。房主可在成员菜单授予播放控制权，结束房间后房间号失效。
-4. 首次加入会载入房主的分集表。客机可以给当前集补自己的片源，用「个人偏移」和「画面对照」校准播放。短暂断线后程序会尝试恢复同一成员、其已有片源和房主当前授予的权限。
+0.3.0 使用房间协议 13。房主与所有客机都需使用 0.3.0，协议 10 的 v0.2.0 无法与本版同房。
 
-5. 房间内按 Enter 发文字消息。消息显示位置、字号和停留时间可调，也可导出当前入房期间收到的聊天记录。
+## 观看模式
 
-Radmin 直连受 Windows 防火墙拦截时，房主可在程序目录以管理员身份运行 `Enable-RadminHost.ps1`，放行 Radmin 网卡的 TCP `49383`。目录服务临时不可用时，已走直连的成员仍可同步，新成员需要等目录恢复后再入房。
+通过播放器上方的模式菜单切换。进入房间后，由房主切换全房模式。
 
-公网直连需要 WebView2 Evergreen Runtime 和支持公网信令的中转服务。可用性取决于双方网络。中转仍能承载房间聊天和播放控制。[0.2.0 冻结记录](docs/0.2.0.md)
+- **自由同看。** 用「打开视频」「B 站视频」或「分集」选择片源。支持本地分集表、B 站普通投稿分 P、番剧和可解析的 B 站分享链接。加入自由同看房间时会载入房主的分集，原表保存在历史。各成员可按集补自己的片源。
+- **放映厅。** 观看同一份放映清单。房主及有播放控制权的成员可以调整清单和切集。本地片目需要各端补自己的文件。可在分集页定位当前集、调整顺序，并在符合当前清单状态时撤销最近的批量布局调整。
+- **短视频。** 从「我的来源」选择频道。抖音有精选、推荐和关注，B 站有推荐。抖音精选可匿名使用，其余频道需对应平台账号。选多个可用频道时按来源轮换。在画面上下划、滚动滚轮或用方向键换条。切换房间作品由有权限的成员发起，其他成员打开该作品跟随。可设置单条循环或自动上划。单人可回看已经刷过的作品。
 
-## 构建与测试
+右上角「账号管理」提供 B 站、抖音的官方登录、换号和本机退出。平台分别保留会话。短视频的点赞、评论、收藏和关注取决于作品、当前账号和平台支持情况。播放权益及画质选项由平台提供。
 
-在 Windows PowerShell 中从仓库根目录运行。脚本下载并校验托管依赖和许可。源码构建可使用系统安装的 VLC 3 x64，也可通过程序旁的 `libvlc/win-x64` 或环境变量 `TWINPLAY_VLC_HOME` 指定 VLC 目录。
+## 创建和加入房间
+
+1. 参与者需使用同一个可信中转服务。把可信运营者另行提供的 `TwinPlay.relay.conf` 放在 `TwinPlay.exe` 同目录。也可自行部署并填写主机、端口和证书配置。[部署说明](relay/README.md) · [配置示例](relay/TwinPlay.relay.conf.example)
+2. 打开「房间」，选择模式和新成员的默认控制权限，点击「创建房间」。把 8 位房间号或邀请文字发给朋友。朋友粘贴到「房间号」后确认加入。
+3. 房间成员菜单可授予或收回播放控制权。具备控制权才能提交房间播放、进度、切集等操作。跟随成员可调本机音量、字幕等，也可以发房间消息。成员区可查看当前来源、播放状态和已确认线路。
+4. 客机先经中转入房，后台按同机／局域网、Radmin VPN、公网直连尝试可用线路，每次入房最多两轮。直连成功后仅切换该成员。短时断线会尝试恢复同一成员及其本机片源。公网直连的可用性取决于双方网络和中转服务是否支持信令。
+
+若 Windows 防火墙拦截 Radmin 直连，房主可在程序目录以管理员身份运行 `Enable-RadminHost.ps1`，放行 Radmin 网卡的 TCP `49383`。
+
+## 播放与聊天
+
+画面获得焦点时，空格播放或暂停，左右键前后跳 5 秒，`O` 跳片头，`F` 切换全屏。短视频默认用上下键或 PageUp、PageDown 换条。可在「观看设置 → 快捷键」修改键位。观看设置也提供倍速、自动连播、字幕、音轨及个人偏移，选项随模式和片源变化。跟随客机可用房主画面对齐本机片源。
+
+房间内按 Enter 打开聊天。聊天位置、字号和停留时间可调，可导出本次入房期间收到的聊天记录。
+
+## 从源码构建
+
+在 Windows PowerShell 从仓库根目录运行。脚本会校验托管依赖及许可证。构建目录可使用系统安装的 VLC 3 x64、程序旁的 `libvlc/win-x64`，或通过 `TWINPLAY_VLC_HOME` 指定 VLC 目录。
 
 ~~~powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
-.\dist\TwinPlay-0.2.0\TwinPlay.exe
+.\dist\TwinPlay-0.3.0\TwinPlay.exe
 ~~~
 
-房间号目录、直连选路、TLS 中转及隔离界面的复验入口见 [房间号测试说明](tests/room-code/README.md)。
+[版本说明](docs/0.3.0.md) · [房间号与本地探针](tests/room-code/README.md)
 
 ## 许可证
 
-TwinPlay 源码采用 MIT 许可证。各第三方依赖适用自己的许可。[MIT 许可证](LICENSE) · [第三方告示](ThirdPartyNotices.txt)
+TwinPlay 源码采用 MIT 许可证。第三方依赖适用各自的许可。[MIT 许可证](LICENSE) · [第三方告示](ThirdPartyNotices.txt)

@@ -36,7 +36,26 @@
             const label = target.getAttribute('title') || target.getAttribute('aria-label') || '';
             return on.test(label) ? true : off.test(label) ? false : null;
         };
+        const submission = work.part && window.__INITIAL_STATE__?.videoData;
+        const data = submission?.bvid === work.path.split('/').at(-1) ? submission : null;
+        const stat = data?.stat;
+        const author = data?.owner;
+        const follow = node(selectors.Follow);
+        const authorId = author?.mid ? String(author.mid) : null;
+        const followLabel = (follow?.getAttribute('aria-label') || follow?.innerText || '').trim();
         const result = {
+            AuthorAvatar: author?.face || null,
+            AuthorName: author?.name || null,
+            AuthorId: authorId,
+            PlayingEpisodeId: identity.episodeId ? String(identity.episodeId) : null,
+            Following: authorId ? (/^(已关注|互相关注|取消关注)$/.test(followLabel) ? true :
+                /^(?:[+＋]\s*)?关注$/.test(followLabel) ? false : null) : null,
+            Likes: panel.count(stat?.like),
+            Comments: panel.count(stat?.reply),
+            Favorites: panel.count(stat?.favorite),
+            Shares: panel.count(stat?.share),
+            Coins: panel.count(stat?.coin),
+            Danmaku: panel.count(stat?.danmaku),
             Liked: state(like, /已点赞|取消点赞/, /^点赞(?:$|[（(])/),
             Favorited: state(favorite, /已收藏|取消收藏/, /^收藏(?:$|[（(])/)
         };
@@ -60,6 +79,67 @@
             return true;
         };
         if (social.action === 'read') return result;
+        if (social.action === 'follow' || social.action === 'unfollow') {
+            if (signedOut) return { ...result, Outcome: 'signed-out' };
+            const desired = social.action === 'follow';
+            if (!authorId || authorId !== social.context?.ExpectedAuthor || result.Following !== !desired)
+                return { ...result, Outcome: 'unavailable' };
+            // On some submission pages the followed button opens its native action list.
+            // Only invoke an exact cancel-follow control in the same author's section.
+            const section = follow?.closest('.up-info-container');
+            const cancel = !desired && section && [...section.querySelectorAll('button,[role="button"],.follow-dropdown-item,.follow-btn-item')]
+                .find(item => item !== follow && (item.getAttribute('aria-label') || item.textContent.trim()) === '取消关注');
+            let sent;
+            if (cancel) sent = click(cancel);
+            else if (section && !desired && followLabel !== '取消关注' &&
+                follow.querySelector('[class*="arrow"],[class*="dropdown"]')) {
+                const event = new MouseEvent('mouseenter');
+                follow.dispatchEvent(event);
+                const target = [...section.querySelectorAll('button,[role="button"],.follow-dropdown-item,.follow-btn-item')]
+                    .find(item => item !== follow && item.textContent.trim() === '取消关注');
+                sent = click(target);
+            } else sent = click(follow);
+            return { ...result, Outcome: sent ? 'requested' : 'unavailable' };
+        }
+        if (social.action === 'coin') {
+            if (signedOut) return { ...result, Outcome: 'signed-out' };
+            const coin = node(selectors.Coin);
+            if (!coin) return result;
+            const pickerSelector = '.coin-wrap,.bili-dialog-m .coin-box,.bili-dialog-m .coin-dialog,.coin-dialog,[role="dialog"]';
+            const findPicker = () => [...document.querySelectorAll(pickerSelector)].find(candidate =>
+                candidate.getClientRects().length && /投币|硬币/.test(candidate.textContent) &&
+                [...candidate.querySelectorAll('button,[role="button"],.coin-bottom .bi-btn')].some(button =>
+                    /^(确定|确认|投币|确认投币|立即投币)$/.test(button.textContent.trim())));
+            let picker = findPicker();
+            if (panel.node && !picker) return { ...result, Outcome: 'closed' };
+            if (!picker && panel.operation !== social.workKey) {
+                panel.operation = social.workKey;
+                click(coin);
+                picker = findPicker();
+            }
+            if (picker) {
+                panel.restore ||= () => { if (guard()) click(picker.closest('.bili-dialog-m,.coin-dialog,[role="dialog"]')
+                    ?.querySelector('.close,.close-btn,.bili-dialog-close,[aria-label="关闭"]')); };
+                result.Shown = panel.show(picker, social.right, guard, [], null, social.width);
+            }
+            return result;
+        }
+        if (social.action.startsWith('danmaku-')) {
+            if (social.action === 'danmaku-sync' && signedOut) return { ...result, Outcome: 'signed-out' };
+            const id = social.action.slice('danmaku-'.length);
+            const find = () => window.__twinPlayDanmakuPanel?.(id, false);
+            let view = find();
+            if (panel.operation !== social.workKey) {
+                panel.operation = social.workKey;
+                window.__twinPlayDanmakuPanel?.(id, true);
+                view = find();
+            }
+            if (view) {
+                panel.restore ||= () => { if (guard()) window.__twinPlayDanmakuPanel?.(id, 'close'); };
+                result.Shown = panel.show(view, social.right, guard, [], null, social.width);
+            }
+            return result;
+        }
         if (social.action === 'like') {
             result.Outcome = signedOut ? 'signed-out' : result.Liked === null ? 'unavailable' :
                 click(like, !work.part) ? 'requested' : 'unavailable';
@@ -67,22 +147,11 @@
         }
         if (social.action === 'comments') {
             if (!commentsHost?.querySelector('bili-comments')) return result;
-            if (commentShadow && !commentShadow.querySelector('style[data-twinplay-social]')) {
-                const style = document.createElement('style');
-                style.setAttribute('data-twinplay-social', '');
-                style.textContent = `
-                    :host-context([data-twinplay-social-panel]) #title { display:none!important; }
-                    :host-context([data-twinplay-social-panel]) {
-                        display:flex; flex-direction:column; min-height:100%; --bili-comments-title-display:none;
-                    }
-                    :host-context([data-twinplay-social-panel]) #header {
-                        order:1; position:sticky; bottom:0; z-index:1; margin-top:auto;
-                        padding-top:8px; background:#191d20;
-                    }
-                `;
-                commentShadow.append(style);
-            }
-            result.Shown = panel.show(commentsHost, social.right, guard, [], null);
+            result.Shown = panel.show(commentsHost, social.right, guard, [], null, social.width);
+            if (result.Shown) panel.layoutComments('bilibili', signedOut,
+                commentHeader?.shadowRoot?.querySelector('#disabled-commentbox'));
+            if (result.Shown && !signedOut) panel.bindDrafts(social.context, 'bilibili',
+                data?.aid ?? window.__playinfo__?.result?.arc?.aid);
             result.CommentCount = commentShadow?.querySelectorAll('bili-comment-thread-renderer').length || 0;
             return result;
         }
@@ -110,7 +179,7 @@
             }
             result.Shown = panel.show(picker, social.right, guard,
                 [...picker.querySelectorAll('.fav-title,.dialog-title,.title')].filter(item =>
-                    /^(添加到收藏夹|收藏夹|收藏)$/.test(item.textContent.trim()) && !item.closest('li,label')), picker.querySelector('.group-list,.fav-list,.content'));
+                    /^(添加到收藏夹|收藏夹|收藏)$/.test(item.textContent.trim()) && !item.closest('li,label')), picker.querySelector('.group-list,.fav-list,.content'), social.width);
         }
         return result;
     }

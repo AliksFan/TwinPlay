@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using LibVLCSharp.Shared;
 using Microsoft.Win32;
@@ -24,32 +25,49 @@ namespace TwinPlay
 
         public static LibVLC Open()
         {
+            var lookup = Stopwatch.StartNew();
+            RoomLog.Write("VLC_LOOKUP_START");
+            var directory = FindRuntime();
+            RoomLog.Write("VLC_LOOKUP_READY elapsedMs=" + lookup.ElapsedMilliseconds);
+            return OpenFrom(directory);
+        }
+
+        private static string FindRuntime()
+        {
             var explicitDirectory = Environment.GetEnvironmentVariable("TWINPLAY_VLC_HOME");
             if (!string.IsNullOrWhiteSpace(explicitDirectory))
-                return OpenFrom(explicitDirectory);
+            {
+                if (!HasRuntime(explicitDirectory))
+                    throw new DirectoryNotFoundException(MissingMessage);
+                return explicitDirectory;
+            }
 
             var bundled = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "libvlc", "win-x64");
             if (HasRuntime(bundled))
-                return OpenFrom(bundled);
+                return bundled;
 
             var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VideoLAN", "VLC");
             if (HasRuntime(installed))
-                return OpenFrom(installed);
+                return installed;
 
             var registered = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\VideoLAN\VLC", "InstallDir", null) as string ??
                              Registry.GetValue(@"HKEY_CURRENT_USER\SOFTWARE\VideoLAN\VLC", "InstallDir", null) as string;
             if (HasRuntime(registered))
-                return OpenFrom(registered);
+                return registered;
 
             throw new DirectoryNotFoundException(MissingMessage);
         }
 
         private static LibVLC OpenFrom(string directory)
         {
-            if (!HasRuntime(directory))
-                throw new DirectoryNotFoundException(MissingMessage);
+            var elapsed = Stopwatch.StartNew();
+            RoomLog.Write("VLC_CORE_START");
             Core.Initialize(Path.GetFullPath(directory));
+            RoomLog.Write("VLC_CORE_READY elapsedMs=" + elapsed.ElapsedMilliseconds);
+            elapsed.Restart();
+            RoomLog.Write("VLC_INSTANCE_START");
             var engine = new LibVLC("--no-video-title-show", "--no-osd", "--no-metadata-network-access", "--no-snapshot-preview");
+            RoomLog.Write("VLC_INSTANCE_READY elapsedMs=" + elapsed.ElapsedMilliseconds);
             RoomLog.Write("PLAYER_ENGINE VLC " + engine.Version);
             return engine;
         }

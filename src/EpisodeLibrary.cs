@@ -103,11 +103,19 @@ namespace TwinPlay
             }
         }
 
+        internal sealed class SoloResume
+        {
+            public int Slot { get; set; }
+            public double Position { get; set; }
+            public Slot Source { get; set; }
+        }
+
         private sealed class Profile
         {
             public int Version { get; set; }
             public Snapshot Current { get; set; }
             public List<Snapshot> History { get; set; }
+            public SoloResume Resume { get; set; }
         }
 
         private sealed class Export
@@ -139,11 +147,42 @@ namespace TwinPlay
             return WithProfileLock<IReadOnlyList<Snapshot>>(() => ReadProfile().History);
         }
 
-        internal void Save(Snapshot current, Snapshot archive = null)
+        internal SoloResume LoadSoloResume(EpisodeSource[] sources)
+        {
+            var resume = WithProfileLock(() => ReadProfile().Resume);
+            if (resume == null || resume.Slot < 1 || resume.Slot > sources.Length || resume.Source == null ||
+                sources[resume.Slot - 1] == null || !PlaybackState.IsValidPosition(resume.Position) ||
+                !resume.Source.HasSameIdentity(Slot.FromSource(sources[resume.Slot - 1])))
+                return null;
+            return resume;
+        }
+
+        internal void SaveSoloResume(int slot, EpisodeSource source, double position)
+        {
+            if (source == null || !PlaybackState.IsValidPosition(position))
+                return;
+            WithProfileLock(() =>
+            {
+                var profile = ReadProfile();
+                var identity = Slot.FromSource(source);
+                if (slot >= 1 && slot <= profile.Current.Slots.Length && profile.Current.Slots[slot - 1] != null &&
+                    identity.HasSameIdentity(profile.Current.Slots[slot - 1]))
+                {
+                    profile.Resume = new SoloResume { Slot = slot, Source = identity, Position = position };
+                    WriteAtomic(path, profile);
+                }
+                return profile;
+            });
+        }
+
+        internal void Save(Snapshot current, Snapshot archive = null, Snapshot expected = null)
         {
             WithProfileLock(() =>
             {
                 var profile = ReadProfile();
+                if (expected != null && (!profile.Current.HasSameSources(expected) ||
+                    profile.Current.SavedUtc.Ticks / TimeSpan.TicksPerMillisecond != expected.SavedUtc.Ticks / TimeSpan.TicksPerMillisecond))
+                    throw new InvalidDataException("The local playlist has changed.");
                 if (current != null)
                     profile.Current = current;
                 if (archive != null)

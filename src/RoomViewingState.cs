@@ -53,6 +53,11 @@ namespace TwinPlay
                 CinemaFinished == finished && Short == shortVideo;
         }
 
+        public RoomViewingState WithCinema(CinemaPlaylist cinema)
+        {
+            return new RoomViewingState(Mode, DefaultCanControl, cinema, CurrentCinemaEntryId, CinemaFinished, Short);
+        }
+
         public void Write(BinaryWriter output)
         {
             output.Write((byte)Mode);
@@ -94,14 +99,17 @@ namespace TwinPlay
     {
         private readonly CinemaEntry[] entries;
         public readonly long Version;
+        // Keys are newly assigned IDs. Values identify the exact entries removed by the undone layout.
+        public readonly IReadOnlyDictionary<long, long> RestoredLocalBindings;
         public int Length { get { return entries.Length; } }
 
         public static readonly CinemaPlaylist Empty = new CinemaPlaylist(0, new CinemaEntry[0]);
 
-        private CinemaPlaylist(long version, CinemaEntry[] entries)
+        private CinemaPlaylist(long version, CinemaEntry[] entries, Dictionary<long, long> restoredLocalBindings = null)
         {
             Version = version;
             this.entries = entries;
+            RestoredLocalBindings = restoredLocalBindings;
         }
 
         public static CinemaPlaylist FromPlaylist(EpisodePlaylist playlist, ref long nextId, long version)
@@ -189,6 +197,46 @@ namespace TwinPlay
             return new CinemaPlaylist(Version + 1, next);
         }
 
+        public CinemaPlaylist RestoreLayout(CinemaPlaylist previous, ref long lastId)
+        {
+            var currentIds = new HashSet<long>(entries.Select(entry => entry.Id));
+            var layout = previous.CopyEntries();
+            for (int index = 0; index < layout.Length; index++)
+                if (layout[index].Id != 0 && !currentIds.Contains(layout[index].Id))
+                    layout[index] = new CinemaEntry(0, layout[index].Source);
+            long firstNewId;
+            var restored = ApplyLayout(layout, ref lastId, out firstNewId);
+            var bindings = new Dictionary<long, long>();
+            for (int index = 0; index < layout.Length; index++)
+            {
+                var entry = restored.entries[index];
+                if (entry.Id >= firstNewId && firstNewId != 0 && entry.Source.Kind == EpisodeKind.Local)
+                    bindings.Add(entry.Id, previous.entries[index].Id);
+            }
+            return new CinemaPlaylist(restored.Version, restored.entries, bindings);
+        }
+
+        public CinemaPlaylist ReadRestoredLocalBindings(BinaryReader input)
+        {
+            int count = input.ReadUInt16();
+            if (count > Length)
+                throw new InvalidDataException("Too many restored cinema bindings.");
+            var live = entries.Where(entry => entry.Id != 0).ToDictionary(entry => entry.Id);
+            var bindings = new Dictionary<long, long>();
+            var oldIds = new HashSet<long>();
+            for (int index = 0; index < count; index++)
+            {
+                long newId = Wire.ReadSequence(input);
+                long oldId = Wire.ReadSequence(input);
+                CinemaEntry entry;
+                if (oldId == 0 || oldId >= newId || live.ContainsKey(oldId) || !oldIds.Add(oldId) ||
+                    bindings.ContainsKey(newId) || !live.TryGetValue(newId, out entry) || entry.Source.Kind != EpisodeKind.Local)
+                    throw new InvalidDataException("Invalid restored cinema binding.");
+                bindings.Add(newId, oldId);
+            }
+            return new CinemaPlaylist(Version, entries, bindings);
+        }
+
         public void Write(BinaryWriter output)
         {
             output.Write(Version);
@@ -223,7 +271,7 @@ namespace TwinPlay
         }
     }
 
-    internal enum CinemaAction : byte { Set, Insert, Clear, Move, Select, Layout }
+    internal enum CinemaAction : byte { Set, Insert, Clear, Move, Select, Layout, UndoLayout }
     internal enum CinemaResult : byte { Applied, NeedsConfirmation, Stale, Forbidden, Unavailable }
 
     internal sealed class CinemaCommand
@@ -296,6 +344,14 @@ namespace TwinPlay
                 expectedVersion, (CinemaEntry[])entries.Clone());
         }
 
+        public static CinemaCommand UndoLayout(long expectedVersion, long expectedEpisodeRun)
+        {
+            if (expectedVersion <= 0 || expectedEpisodeRun < 0)
+                throw new ArgumentException("Invalid cinema undo.");
+            return new CinemaCommand(CinemaAction.UndoLayout, 0, 0, 0, default(EpisodeReference),
+                expectedEpisodeRun, expectedVersion);
+        }
+
         public void Write(BinaryWriter output)
         {
             output.Write((byte)Action);
@@ -318,6 +374,10 @@ namespace TwinPlay
                     break;
                 case CinemaAction.Select:
                     output.Write(EntryId);
+                    break;
+                case CinemaAction.UndoLayout:
+                    output.Write(ExpectedVersion);
+                    output.Write(ConfirmedEpisodeRun.Value);
                     break;
                 case CinemaAction.Layout:
                     output.Write(ExpectedVersion);
@@ -353,6 +413,8 @@ namespace TwinPlay
                         return Select(Wire.ReadSequence(input));
                     case CinemaAction.Layout:
                         return ReadLayout(input);
+                    case CinemaAction.UndoLayout:
+                        return UndoLayout(Wire.ReadSequence(input), Wire.ReadSequence(input));
                     default:
                         throw new InvalidDataException("Invalid cinema action.");
                 }

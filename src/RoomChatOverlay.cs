@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -35,7 +37,9 @@ namespace TwinPlay
         private readonly StackPanel composition = new StackPanel { Visibility = Visibility.Collapsed };
         private readonly Border form;
         private readonly TextBox input;
-        private readonly TextBlock feedback;
+        private readonly TextBlock feedback, count;
+        private readonly Popup fullMessage;
+        private Border pressedRow;
         private readonly Border faces;
         private readonly Button send;
         private readonly WrapPanel faceChoices = new WrapPanel();
@@ -57,6 +61,8 @@ namespace TwinPlay
         public Guid RoomVisit { get; private set; }
         public bool CanExport { get { return RoomVisit != Guid.Empty && supported; } }
         public bool HasFocus { get { return composition.IsKeyboardFocusWithin; } }
+        public bool ComposerOpen { get { return IsEditing; } }
+        public FrameworkElement Composer { get { return composition; } }
         private bool IsEditing { get { return composition.Visibility == Visibility.Visible; } }
 
         public RoomChatOverlay(Grid chrome, Window window, Style buttonStyle, FrameworkElement settingsPanel)
@@ -71,9 +77,11 @@ namespace TwinPlay
             Panel.SetZIndex(surface, 1);
             chrome.Children.Add(surface);
             surface.Children.Add(group);
+            fullMessage = new Popup { Placement = PlacementMode.Top, AllowsTransparency = true,
+                StaysOpen = false, Focusable = false, VerticalOffset = -3 };
+            window.Deactivated += delegate { fullMessage.IsOpen = false; };
             group.Children.Add(rows);
             group.Children.Add(composition);
-            KeyboardNavigation.SetTabNavigation(composition, KeyboardNavigationMode.Cycle);
             surface.SizeChanged += delegate { FitToSurface(); };
             group.SizeChanged += delegate { Position(); };
             composition.SizeChanged += delegate(object sender, SizeChangedEventArgs args)
@@ -105,6 +113,9 @@ namespace TwinPlay
             InputMethod.SetIsInputMethodEnabled(input, true);
             input.TextChanged += delegate
             {
+                int length = input.Text.Length;
+                count.Text = length.ToString(CultureInfo.InvariantCulture) + " / " + input.MaxLength;
+                count.Visibility = length >= input.MaxLength - 30 ? Visibility.Visible : Visibility.Collapsed;
                 if (!waitingForAck)
                 {
                     if (access == ChatAccess.Ready)
@@ -120,12 +131,31 @@ namespace TwinPlay
                     imeCommittedAt = PlaybackState.Now;
                 imeComposing = false;
             });
+            ViewerFocus.SetEditorArea(input, composition);
             input.LostKeyboardFocus += delegate { imeComposing = false; };
             fields.Children.Add(input);
+            var handle = new Border
+            {
+                MinHeight = 16, Background = Brushes.Transparent, Cursor = Cursors.SizeAll,
+                Child = new Border { Width = 27, Height = 3, CornerRadius = new CornerRadius(2), Background = Mint }
+            };
+            AutomationProperties.SetAutomationId(handle, "ChatDragHandle");
+            AutomationProperties.SetName(handle, "拖动聊天位置");
+            handle.PreviewMouseLeftButtonDown += BeginDrag;
+            count = new TextBlock
+            {
+                Visibility = Visibility.Collapsed, Foreground = Mint, FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 3, 7, 0)
+            };
+            AutomationProperties.SetAutomationId(count, "ChatLength");
+            var formFields = new StackPanel();
+            formFields.Children.Add(handle);
+            formFields.Children.Add(fields);
+            formFields.Children.Add(count);
             form = new Border
             {
-                Child = fields, Background = Cinema, CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(4, 6, 4, 4), Margin = new Thickness(0, 4, 0, 0)
+                Child = formFields, Background = Cinema, CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(4, 2, 4, 4), Margin = new Thickness(0, 4, 0, 0)
             };
             form.PreviewMouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs args)
             {
@@ -166,6 +196,13 @@ namespace TwinPlay
             AutomationProperties.SetAutomationId(faces, "ChatFaceChoices");
             AutomationProperties.SetName(faces, "表情与颜文字");
             composition.Children.Add(faces);
+            chrome.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((sender, args) =>
+            {
+                var origin = args.OriginalSource as DependencyObject;
+                if (faces.IsVisible && !ViewerFocus.Within(origin, faces) && !ViewerFocus.Within(origin, picker))
+                    HideFaces();
+            }), true);
+            window.Deactivated += delegate { HideFaces(); };
             SetFeedback("");
         }
 
@@ -181,6 +218,7 @@ namespace TwinPlay
         public void Clear()
         {
             RoomVisit = Guid.Empty;
+            fullMessage.IsOpen = false;
             sendMessage = null;
             supported = preview = waitingForAck = false;
             UpdatePreviewPanel();
@@ -236,7 +274,10 @@ namespace TwinPlay
         {
             surface.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             if (!active)
+            {
+                fullMessage.IsOpen = false;
                 HideComposer();
+            }
         }
 
         public void SetPreview(bool enabled)
@@ -290,6 +331,7 @@ namespace TwinPlay
         {
             if (RoomVisit == Guid.Empty || !surface.IsVisible)
                 return;
+            fullMessage.IsOpen = false;
             if (!IsEditing && !waitingForAck)
                 SetFeedback(ConnectionMessage());
             composition.Visibility = Visibility.Visible;
@@ -332,9 +374,9 @@ namespace TwinPlay
                 pendingToken = Guid.NewGuid();
                 pendingText = text;
             }
+            HideFaces();
             if (sendMessage(pendingToken, text))
             {
-                HideFaces();
                 SetWaiting(true);
                 SetFeedback("发送中…");
             }
@@ -397,7 +439,6 @@ namespace TwinPlay
             {
                 faces.Visibility = Visibility.Visible;
                 FitToSurface();
-                ((Button)faceChoices.Children[0]).Focus();
             }
         }
 
@@ -405,12 +446,13 @@ namespace TwinPlay
         {
             faceChoices.Children.Add(MakeButton(value, "ChatFace" + index, () =>
             {
+                if (waitingForAck || imeComposing)
+                    return;
                 var start = input.SelectionStart;
                 if (input.Text.Length - input.SelectionLength + value.Length <= input.MaxLength)
                 {
                     input.SelectedText = value;
                     input.Select(start + value.Length, 0);
-                    HideFaces();
                     input.Focus();
                 }
                 else
@@ -418,7 +460,7 @@ namespace TwinPlay
             }));
         }
 
-        private void HideFaces()
+        public void HideFaces()
         {
             if (faces.Visibility == Visibility.Collapsed)
                 return;
@@ -479,10 +521,7 @@ namespace TwinPlay
             };
             AutomationProperties.SetAutomationId(body, id);
             AutomationProperties.SetName(body, name + "：" + text);
-            row.ToolTip = new TextBlock
-            {
-                Text = name + "：" + text, MaxWidth = 385, TextWrapping = TextWrapping.Wrap, FontFamily = ChatFont
-            };
+            row.ToolTip = "点按阅读截断的消息 · 拖动可调整位置";
             row.PreviewMouseLeftButtonDown += BeginDrag;
             latestRows.Add(row);
         }
@@ -519,6 +558,8 @@ namespace TwinPlay
             int count = latestRows.Count - first;
             if (rows.Children.Count != count || count > 0 && rows.Children[0] != latestRows[first])
             {
+                if (fullMessage.IsOpen && !latestRows.GetRange(first, count).Contains(fullMessage.PlacementTarget as Border))
+                    fullMessage.IsOpen = false;
                 rows.Children.Clear();
                 for (int i = first; i < latestRows.Count; i++)
                     rows.Children.Add(latestRows[i]);
@@ -548,6 +589,9 @@ namespace TwinPlay
         {
             if (!surface.CaptureMouse())
                 return;
+            pressedRow = sender as Border;
+            if (!latestRows.Contains(pressedRow))
+                pressedRow = null;
             var at = args.GetPosition(surface);
             dragStart = at;
             dragOffset = at - new Point(Canvas.GetLeft(group), Canvas.GetTop(group));
@@ -580,13 +624,44 @@ namespace TwinPlay
         {
             if (!dragStart.HasValue)
                 return;
+            var row = moving ? null : pressedRow;
             surface.ReleaseMouseCapture();
             args.Handled = true;
+            if (row != null && rows.Children.Contains(row))
+                ShowFullMessage(row);
+        }
+
+        private void ShowFullMessage(Border row)
+        {
+            var line = (Grid)row.Child;
+            var name = (TextBlock)line.Children[0];
+            var body = (TextBlock)line.Children[1];
+            var dpi = VisualTreeHelper.GetDpi(body).PixelsPerDip;
+            var type = new Typeface(body.FontFamily, body.FontStyle, body.FontWeight, body.FontStretch);
+            var text = new FormattedText(body.Text, CultureInfo.CurrentUICulture, body.FlowDirection,
+                type, body.FontSize, body.Foreground, dpi);
+            var nameType = new Typeface(name.FontFamily, name.FontStyle, name.FontWeight, name.FontStretch);
+            var nick = new FormattedText(name.Text, CultureInfo.CurrentUICulture, name.FlowDirection,
+                nameType, name.FontSize, name.Foreground, dpi);
+            if (text.WidthIncludingTrailingWhitespace <= body.ActualWidth + 1 &&
+                nick.WidthIncludingTrailingWhitespace <= name.ActualWidth + 1)
+                return;
+            var readable = new TextBlock { Text = name.Text + "：" + body.Text, FontFamily = ChatFont,
+                FontSize = Preferences.FontSize, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap };
+            var scroll = new ScrollViewer { Content = readable, Focusable = false,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = Math.Max(80, surface.ActualHeight * .7) };
+            var card = new Border { Background = Cinema, BorderBrush = Mint, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7), Padding = new Thickness(9), Child = scroll, MaxWidth = group.MaxWidth };
+            AutomationProperties.SetAutomationId(card, "ChatFullMessage");
+            fullMessage.PlacementTarget = row;
+            fullMessage.Child = card;
+            fullMessage.IsOpen = true;
         }
 
         private void StopDrag()
         {
             dragStart = null;
+            pressedRow = null;
             if (moving)
                 Preferences.Save();
             moving = false;

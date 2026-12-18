@@ -65,7 +65,7 @@ namespace TwinPlay
                     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TwinPlay", "WanWebView")
                     : Path.GetFullPath(isolated) + ".wan";
                 var options = new CoreWebView2EnvironmentOptions("--disable-features=WebRtcHideLocalIpsWithMdns");
-                var environment = await CoreWebView2Environment.CreateAsync(null, profile, options);
+                var environment = await CoreWebView2Environment.CreateAsync(PlatformWebProfiles.BrowserExecutableFolder, profile, options);
                 if (Volatile.Read(ref closing) != 0)
                     return;
                 stage = "controller";

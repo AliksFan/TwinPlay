@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Windows.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -13,19 +14,23 @@ namespace TwinPlay
     {
         private Border workSocialPanel;
         private TextBlock workSocialStatus;
-        private Button workSocialAnchor;
+        private Button workSocialAnchor, workSocialResize;
         private string workSocialAction;
-        private bool workSocialShown, workSocialCommentsReported;
+        private bool workSocialShown, workSocialCommentsReported, workSocialExpanded;
         private bool? workLiked, workFavorited, likeBeforeRequest;
         private bool likeInProgress;
         private double likeDeadline, workSocialDeadline, nextSocialRead;
         private long workSocialRevision, likeRevision;
         private Task socialPoll;
+        private readonly DispatcherTimer loginHintTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
 
         private const double SocialTop = 62;
         private const double SocialBottom = 72;
         private const double SocialOuterRight = 68;
         private const double SocialWidth = 370;
+
+        public bool IsReadingWorkComments { get { return workSocialAction == "comments"; } }
+        public event Action SocialNavigationChanged;
 
         private bool WorkSocialOpen { get { return workSocialAction != null; } }
         private bool WorkSocialAvailable
@@ -40,29 +45,39 @@ namespace TwinPlay
 
         private void AttachWorkSocialControls()
         {
-            Find<Button>("ShortLike").Click += async delegate { await ToggleWorkLike(); };
-            Find<Button>("ShortComments").Click += delegate { OpenWorkSocial("comments", Find<Button>("ShortComments")); };
-            Find<Button>("ShortFavorite").Click += delegate { OpenWorkSocial("favorite", Find<Button>("ShortFavorite")); };
             Find<Button>("CloseWorkSocial").Click += delegate { CloseWorkSocial(restoreFocus: true); };
             workSocialPanel = Find<Border>("WorkSocialPanel");
+            AttachSocialRail();
             workSocialStatus = Find<TextBlock>("WorkSocialStatus");
+            workSocialResize = Find<Button>("ResizeWorkSocial");
+            workSocialResize.Click += delegate
+            {
+                workSocialExpanded = !workSocialExpanded;
+                LayoutWorkSocial();
+                nextSocialRead = 0;
+            };
             chrome.SizeChanged += delegate { LayoutWorkSocial(); };
+            loginHintTimer.Tick += delegate { ClearAccountLoginHint(); };
+            Find<Button>("ShowAccounts").Click += delegate { ClearAccountLoginHint(); };
         }
 
-        private Task<WorkSocialState> WorkSocialAsync(string action)
+        private Task<WorkSocialState> WorkSocialAsync(string action, string expectedAuthor = null)
         {
             double right = SocialOuterRight - surface.Margin.Right;
+            double width = WorkSocialOpen ? workSocialPanel.Width : SocialWidth;
             string key = workSocialRevision.ToString(CultureInfo.InvariantCulture);
+            var context = CreateSocialContext(action);
+            context.ExpectedAuthor = expectedAuthor;
             if (web != null)
-                return web.SocialAsync(action, right, key);
+                return web.SocialAsync(action, right, width, key, context);
             if (douyin != null)
-                return douyin.SocialAsync(action, right, key);
+                return douyin.SocialAsync(action, right, width, key, context);
             return Task.FromResult<WorkSocialState>(null);
         }
 
         private async Task ToggleWorkLike()
         {
-            if (!WorkSocialAvailable || likeInProgress)
+            if (!WorkSocialAvailable || likeInProgress || !CanUseSocialAccount())
                 return;
             CloseWorkSocial();
             var generation = mediaGeneration;
@@ -82,8 +97,10 @@ namespace TwinPlay
             else
             {
                 likeInProgress = false;
-                ShowSocialFeedback(result != null && result.Outcome == "signed-out"
-                    ? "请先在账号管理登录，再点赞。" : "当前作品暂时无法点赞。");
+                bool signedOut = result != null && result.Outcome == "signed-out";
+                if (signedOut)
+                    HintAccountLogin(web != null ? "B 站" : "抖音");
+                ShowSocialFeedback(signedOut ? "未登录，请在右上角「账号管理」登录。" : "点赞暂不可用。");
             }
             DrawSocialIcons();
         }
@@ -92,9 +109,10 @@ namespace TwinPlay
         {
             if (!WorkSocialAvailable)
                 return;
+            if (CurrentSocialSession.Suspended || action == "favorite" && !CanUseSocialAccount())
+                return;
             bool toggleOff = workSocialAction == action;
             DismissPanels();
-            CloseBiliInteractionMenu();
             if (toggleOff)
                 return;
             workSocialRevision++;
@@ -102,11 +120,34 @@ namespace TwinPlay
             workSocialAction = action;
             workSocialDeadline = PlaybackState.Now + 12;
             nextSocialRead = 0;
-            SetSocialPanelStatus(action == "comments" ? "正在读取评论…" : "正在读取收藏夹…");
-            AutomationProperties.SetName(workSocialPanel, action == "comments" ? "评论" : "收藏夹");
+            string label = WorkSocialLabel(action);
+            SetSocialPanelStatus("正在读取" + label + "…");
+            AutomationProperties.SetName(workSocialPanel, label);
+            UpdateSocialNavigation();
             workSocialPanel.Visibility = Visibility.Visible;
             LayoutWorkSocial();
             ShowPlaybackControls();
+        }
+
+        private static string WorkSocialLabel(string action)
+        {
+            switch (action)
+            {
+                case "comments": return "评论";
+                case "favorite": return "收藏夹";
+                case "coin": return "投币";
+                case "danmaku-keywords": return "屏蔽词";
+                case "danmaku-sync": return "账号屏蔽列表";
+                case "danmaku-advanced": return "更多弹幕设置";
+                default: return "弹幕";
+            }
+        }
+
+        private void UpdateSocialNavigation()
+        {
+            UpdateEpisodeStepAccess();
+            if (SocialNavigationChanged != null)
+                SocialNavigationChanged();
         }
 
         private void SetSocialPanelStatus(string message)
@@ -124,6 +165,14 @@ namespace TwinPlay
             if (!WorkSocialOpen)
                 return;
             double width = Math.Max(0, Math.Min(SocialWidth, chrome.ActualWidth - SocialOuterRight - surface.Margin.Left - 12));
+            double compact = Math.Min(width, Math.Max(220, chrome.ActualWidth - 365));
+            workSocialResize.Visibility = width - compact < 1 ? Visibility.Collapsed : Visibility.Visible;
+            workSocialResize.Content = workSocialExpanded ? "›" : "‹";
+            workSocialResize.ToolTip = workSocialExpanded ? "收回到紧凑宽度" : "展开互动浮层";
+            AutomationProperties.SetName(workSocialResize, (string)workSocialResize.ToolTip);
+            width = workSocialExpanded ? width : compact;
+            if (workSocialPanel.Width != width)
+                nextSocialRead = 0;
             workSocialPanel.Width = width;
             if (!workSocialShown)
                 return;
@@ -143,9 +192,6 @@ namespace TwinPlay
         {
             if (douyin != null)
                 douyin.SetSocialInput(enabled);
-            var page = web != null ? web.View : douyin != null ? douyin.View : null;
-            if (page != null)
-                InputMethod.SetIsInputMethodEnabled(page, enabled || web != null && web.Settings);
             if (!enabled)
                 chrome.Background = web != null && web.Settings ? Brushes.Transparent : SurfaceInput;
         }
@@ -156,23 +202,32 @@ namespace TwinPlay
                 return;
             var anchor = workSocialAnchor;
             workSocialAnchor = null;
+            bool wasReading = IsReadingWorkComments;
             workSocialAction = null;
+            activeSocialDraft = null;
             workSocialRevision++;
             workSocialShown = workSocialCommentsReported = false;
             workSocialPanel.Visibility = Visibility.Collapsed;
             SetSocialPageInput(false);
             var closing = WorkSocialAsync("close");
-            if (restoreFocus && anchor != null && anchor.IsVisible && (mainWindow.IsActive || overlay.Window.IsActive))
+            if (wasReading)
+                UpdateSocialNavigation();
+            if (restoreFocus && anchor != null && anchor.IsVisible && !ViewerFocus.IsEditor(Keyboard.FocusedElement as DependencyObject) &&
+                (mainWindow.IsActive || overlay.Window.IsActive) && !chrome.IsKeyboardFocused)
             {
                 overlay.Window.Activate();
-                Keyboard.Focus(anchor);
+                ViewerFocus.ReturnToSurface(anchor);
             }
             await closing;
         }
 
         private void ResetWorkSocial()
         {
+            if (!WorkSocialOpen)
+                workSocialRevision++;
             CloseWorkSocial();
+            ResetSocialRailWork();
+            ResetSocialFollow();
             likeRevision++;
             likeInProgress = false;
             workLiked = workFavorited = null;
@@ -183,7 +238,7 @@ namespace TwinPlay
 
         private void UpdateWorkSocial()
         {
-            if (!WorkSocialAvailable)
+            if (!WorkSocialAvailable || CurrentSocialSession.Suspended)
             {
                 CloseWorkSocial();
                 return;
@@ -196,8 +251,6 @@ namespace TwinPlay
                 ShowSocialFeedback("平台暂未确认点赞状态。");
             }
             if ((socialPoll != null && !socialPoll.IsCompleted) || now < nextSocialRead)
-                return;
-            if (!WorkSocialOpen && !controlsVisible && !likeInProgress)
                 return;
             nextSocialRead = now + (likeInProgress || WorkSocialOpen && !workSocialShown ? .4 : 1.25);
             string action = WorkSocialOpen && now < workSocialDeadline ? workSocialAction : "read";
@@ -216,12 +269,14 @@ namespace TwinPlay
                     RoomLog.Write("WORK_SOCIAL_STATE platform=" + (web != null ? "bilibili" : "douyin") +
                         " liked=" + result.Liked + " favorited=" + result.Favorited);
                 }
+                ReadSocialRailWork(result);
                 workLiked = result.Liked;
                 workFavorited = result.Favorited;
                 if (likeInProgress && workLiked.HasValue && likeBeforeRequest != workLiked && !double.IsInfinity(likeDeadline))
                     likeInProgress = false;
                 DrawSocialIcons();
             }
+            CheckSocialFollow(result);
             if (!WorkSocialOpen)
                 return;
             if (result != null && (result.Outcome == "mismatch" || result.Outcome == "closed"))
@@ -237,8 +292,6 @@ namespace TwinPlay
                     SetSocialPanelStatus("");
                     LayoutWorkSocial();
                     SetSocialPageInput(true);
-                    if (keyboardNavigation && (mainWindow.IsActive || overlay.Window.IsActive))
-                        (web != null ? web.View : douyin.View).Focus();
                     RoomLog.Write("WORK_SOCIAL_PANEL platform=" + (web != null ? "bilibili" : "douyin") + " action=" + action);
                 }
                 if (result.CommentCount > 0 && !workSocialCommentsReported)
@@ -260,11 +313,12 @@ namespace TwinPlay
                     RoomLog.Write("WORK_SOCIAL_SIGNED_OUT platform=" + (web != null ? "bilibili" : "douyin") +
                         " action=" + workSocialAction);
                     workSocialDeadline = 0;
+                    HintAccountLogin(web != null ? "B 站" : "抖音");
                 }
                 if (unavailable)
                     workSocialDeadline = PlaybackState.Now;
-                SetSocialPanelStatus(wasSignedOut ? "请先在账号管理登录，再选择收藏夹。" :
-                    workSocialAction == "comments" ? "暂时无法打开当前作品的官方评论。" : "暂时无法打开当前作品的官方收藏夹。");
+                SetSocialPanelStatus(wasSignedOut ? "未登录，请在右上角「账号管理」登录。" :
+                    WorkSocialLabel(workSocialAction) + "暂不可用。");
             }
             else if (workSocialShown)
             {
@@ -275,27 +329,30 @@ namespace TwinPlay
             }
         }
 
+        private void HintAccountLogin(string platform)
+        {
+            var button = Find<Button>("ShowAccounts");
+            string hint = platform + " · 登录后可使用此功能";
+            AutomationProperties.SetHelpText(button, hint);
+            button.ToolTip = "账号管理 · " + hint;
+            Find<FrameworkElement>("AccountsLoginMark").Visibility = Visibility.Visible;
+            ShowPlaybackControls();
+            loginHintTimer.Stop();
+            loginHintTimer.Start();
+        }
+
+        private void ClearAccountLoginHint()
+        {
+            loginHintTimer.Stop();
+            Find<FrameworkElement>("AccountsLoginMark").Visibility = Visibility.Collapsed;
+            var button = Find<Button>("ShowAccounts");
+            AutomationProperties.SetHelpText(button, "");
+            button.ToolTip = AutomationProperties.GetName(button);
+        }
+
         private void ShowSocialFeedback(string message)
         {
-            ShowRoomFeedback(message, (Brush)mainWindow.FindResource("EpisodeError"));
-        }
-
-        private void DrawSocialIcons()
-        {
-            var like = Find<Button>("ShortLike");
-            var favorite = Find<Button>("ShortFavorite");
-            like.IsEnabled = !likeInProgress;
-            SetSocialIcon(like, workLiked == true, workLiked == true ? "取消点赞" : "点赞");
-            SetSocialIcon(favorite, workFavorited == true, workFavorited == true ? "管理收藏夹" : "收藏夹");
-        }
-
-        private void SetSocialIcon(Button button, bool selected, string name)
-        {
-            var path = (System.Windows.Shapes.Path)button.Content;
-            path.Fill = selected ? (Brush)mainWindow.FindResource("CinemaAccent") : null;
-            AutomationProperties.SetName(button, name);
-            button.ToolTip = name;
-            AutomationProperties.SetItemStatus(button, selected ? "已选中" : "");
+            ShowSocialRailFeedback(message);
         }
     }
 }

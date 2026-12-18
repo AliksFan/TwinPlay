@@ -1,5 +1,7 @@
 # TwinPlay 短视频本机试用版
 
+> 本页记录历史试用包。0.3.0 正式包解压后直接运行 TwinPlay.exe。[正式版安装与操作](../../README.md)
+
 把整个目录解压到有写入权限的位置。打开 `app/TwinPlay.exe` 可直接试用单人播放。VLC 3.0.24 和 WebView2 SDK 加载器已随包提供。Windows 10 或 11 x64 需要 .NET Framework 4.8 和 WebView2 Evergreen Runtime。
 
 本次修正短视频在途接手。房间选中已经开始预载的同一作品时，播放器继续使用当时的 WebView2 导航与缓冲。确认为失效、失败或超过候选加载期限时，恢复到普通打开流程。

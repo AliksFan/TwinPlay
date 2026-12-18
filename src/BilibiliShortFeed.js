@@ -18,8 +18,10 @@
             !/^\/video\/BV[A-Za-z0-9]{10}\/?$/.test(link.pathname)) continue;
         const parts = new URLSearchParams(link.search).getAll('p');
         if (parts.length > 1 || parts.length === 1 && !/^[1-9][0-9]*$/.test(parts[0])) continue;
+        const image = card.querySelector('.bili-video-card__image img');
         works.push({ Url: link.origin + link.pathname + '?p=' + (parts[0] || '1'),
-            Title: (title.getAttribute('title') || link.textContent || '').trim().slice(0, 160) });
+            Title: (title.getAttribute('title') || link.textContent || '').trim().slice(0, 160),
+            CoverUrl: image?.currentSrc || image?.src || null });
     }
-    return { Cards: works };
+    return { FeedPresent: !!feed, Cards: works };
 })

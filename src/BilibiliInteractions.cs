@@ -62,10 +62,10 @@ namespace TwinPlay
         }
 
         internal static async Task<WorkSocialState> SocialAsync(CoreWebView2 browser, EpisodeSource source,
-            string action, double right, string workKey)
+            string action, double right, double width, string workKey, WorkSocialContext context)
         {
             var json = new JavaScriptSerializer();
-            var command = json.Serialize(new { action, right, workKey });
+            var command = json.Serialize(new { action, right, width, workKey, context });
             var response = await browser.ExecuteScriptAsync(WorkSocialState.Script.Value +
                 "(" + command + ",panel => (" + Script.Value + ")(" + PageCommand(json, source) +
                 ",null," + command + ",panel,() => window.__twinPlayInteractionIdentity?.(" +
@@ -104,7 +104,7 @@ namespace TwinPlay
 
     internal static class BilibiliInteractionWindow
     {
-        public static Window Show(Window owner, EpisodeSource source, BilibiliInteractionAction action)
+        public static Window Show(Window owner, EpisodeSource source, BilibiliInteractionAction action, Action<int> shortcut)
         {
             EpisodeSource work;
             if (source == null || !source.IsWeb || !EpisodeSource.TryBilibili(source.Url, out work) ||
@@ -112,6 +112,7 @@ namespace TwinPlay
                 return null;
 
             var view = new WebView2();
+            WebViewerInput.EnableIme(view);
             AutomationProperties.SetName(view, "B 站官方作品页");
             var status = new TextBlock { Text = "正在打开 B 站官方作品页…", Margin = new Thickness(12, 8, 12, 8) };
             var panel = new DockPanel();
@@ -131,13 +132,22 @@ namespace TwinPlay
                 {
                     var environment = await BilibiliBrowser.GetEnvironmentAsync();
                     if (closed) return;
-                    try { await view.EnsureCoreWebView2Async(environment); }
+                    try { await view.EnsureCoreWebView2Async(environment,
+                        PlatformWebProfiles.Options(environment, PlatformWebProfiles.Current(true))); }
                     catch { BilibiliBrowser.DiscardEnvironment(environment); throw; }
                     if (closed) return;
                     var core = view.CoreWebView2;
                     core.IsMuted = true;
                     core.Settings.AreDevToolsEnabled = false;
-                    core.Settings.IsWebMessageEnabled = false;
+                    core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+                    core.Settings.AreDefaultContextMenusEnabled = false;
+                    core.Settings.IsWebMessageEnabled = true;
+                    core.WebMessageReceived += (sender, args) =>
+                    {
+                        int key;
+                        if (!closed && work.MatchesUrl(args.Source) && WebViewerInput.TryShortcut(args.WebMessageAsJson, out key))
+                            shortcut(key);
+                    };
                     ulong navigation = 0;
                     core.NavigationStarting += (sender, args) =>
                     {
@@ -147,6 +157,8 @@ namespace TwinPlay
                     core.NewWindowRequested += (sender, args) => args.Handled = true;
                     core.DownloadStarting += (sender, args) => args.Cancel = true;
                     core.PermissionRequested += (sender, args) => args.State = CoreWebView2PermissionState.Deny;
+                    await WebViewerInput.InstallAsync(core, playerKeys: true);
+                    if (closed) return;
                     await core.AddScriptToExecuteOnDocumentCreatedAsync(
                         "if (top === window && location.origin === 'https://www.bilibili.com') " +
                         "addEventListener('play', event => { if (event.target instanceof HTMLMediaElement) event.target.pause(); }, true);");

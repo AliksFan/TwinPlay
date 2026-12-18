@@ -17,53 +17,132 @@ namespace TwinPlay
     {
         private const string PlaylistFilter = "TwinPlay 分集表 (*.twinplaylist)|*.twinplaylist";
         private readonly EpisodeLibrary cinemaLibrary = new EpisodeLibrary(true);
+        private Action undoEpisodeEdit;
         private EpisodeLibrary ActiveLibrary { get { return InCinema ? cinemaLibrary : library; } }
 
         private void UpdatePlaylistActions()
         {
             bool mayEdit = !InCinema || canControl;
             int length = InCinema ? Cinema.Length : sources.Count;
-            Find<Button>("OpenBilibili").IsEnabled = mayEdit && (!InCinema || length < EpisodePlaylist.MaxSlots);
-            Find<Button>("ImportFiles").IsEnabled = mayEdit;
-            Find<Button>("OpenPlaylist").IsEnabled = mayEdit;
-            Find<Button>("PlaylistHistory").IsEnabled = mayEdit;
-            Find<Button>("ClearPlaylist").IsEnabled = mayEdit && length > 0;
-            Find<Button>("OrderPlaylist").IsEnabled = mayEdit && length > 0;
+            var openBilibili = Find<Button>("OpenBilibili");
+            openBilibili.IsEnabled = mayEdit && (!InCinema || length < EpisodePlaylist.MaxSlots);
+            openBilibili.Visibility = openBilibili.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            var import = Find<Button>("ImportFiles");
+            import.IsEnabled = mayEdit || CanBatchFillCinema;
+            import.Visibility = import.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("EpisodeMore").Visibility = mayEdit ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("SavePlaylistDirect").Visibility = mayEdit ? Visibility.Collapsed : Visibility.Visible;
+            import.ToolTip = InCinema && !mayEdit ? "批量补本机分集" : "批量选视频，可追加、替换整表或补片";
+            AutomationProperties.SetName(import, InCinema && !mayEdit ? "批量补片" : "批量选视频");
         }
 
         private void AttachPlaylistActions()
         {
-            Find<Button>("ClearPlaylist").Click += delegate
+            var more = Find<Button>("EpisodeMore");
+            more.Click += delegate { OpenPlaylistActions(more); };
+            Find<Button>("SavePlaylistDirect").Click += delegate { SavePlaylistFile(); };
+            Find<Button>("UndoEpisodeEdit").Click += delegate
             {
-                if (InCinema)
-                {
-                    if (Cinema.Length > 0)
-                        ReplaceCinemaPlaylist(new EpisodeSource[0], archive: true, notice: "已清空。可从历史恢复。");
-                }
-                else if (sources.Count > 0 && ReplacePlaylist(new EpisodeSource[0], archive: true))
-                    SetEpisodeNotice("已清空。可从历史恢复。");
+                var undo = undoEpisodeEdit;
+                ClearEpisodeUndo();
+                if (undo != null)
+                    undo();
             };
-            Find<Button>("OpenPlaylist").Click += delegate { OpenPlaylistFile(); };
-            Find<Button>("SavePlaylist").Click += delegate { SavePlaylistFile(); };
-            Find<Button>("OrderPlaylist").Click += delegate
-            {
-                if (InCinema)
-                {
-                    if (canControl && Cinema.Length > 0)
-                        OrderCinema();
-                    return;
-                }
-                if (sources.Count == 0)
-                    return;
-                List<EpisodeSource> ordered;
-                if (!EpisodeOrdering.TryOrder(sources, out ordered))
-                    SetEpisodeNotice("整理后会超过 " + EpisodePlaylist.MaxSlots + " 格，已保留原表。", true);
-                else if (ReplacePlaylist(ordered, archive: true))
-                    SetEpisodeNotice("已整理 " + ordered.Count + " 格。");
-            };
-            var history = Find<Button>("PlaylistHistory");
-            history.Click += delegate { ShowPlaylistHistory(history); };
+
             AutomationProperties.SetLiveSetting(Find<TextBlock>("EpisodeNotice"), AutomationLiveSetting.Polite);
+        }
+
+        private void OpenPlaylistActions(Button more)
+        {
+            if (InCinema && !canControl)
+                return;
+            bool hasRows = (InCinema ? Cinema.Length : sources.Count) > 0;
+            ShowEpisodeChoices(more,
+                EpisodeChoice("OpenPlaylist", "打开分集表", OpenPlaylistFile),
+                EpisodeChoice("SavePlaylist", "另存分集表", SavePlaylistFile),
+                EpisodeChoice("PlaylistHistory", "分集表历史", () =>
+                    more.Dispatcher.BeginInvoke(new Action(() => ShowPlaylistHistory(more)))),
+                hasRows ? EpisodeChoice("OrderPlaylist", "自动整理", OrderPlaylist) : null,
+                hasRows ? EpisodeChoice("ClearPlaylist", "清空分集表", ClearPlaylist) : null);
+        }
+
+        private void OrderPlaylist()
+        {
+            if (InCinema)
+            {
+                if (canControl && Cinema.Length > 0)
+                    OrderCinema();
+                return;
+            }
+            if (sources.Count == 0)
+                return;
+            List<EpisodeSource> ordered;
+            if (!EpisodeOrdering.TryOrder(sources, out ordered))
+                SetEpisodeNotice("整理后会超过 " + EpisodePlaylist.MaxSlots + " 格，已保留原表。", true);
+            else if (ReplacePlaylist(ordered, archive: true, followSource: true))
+                SetEpisodeNotice("已整理 " + ordered.Count + " 格。");
+        }
+
+        private void ClearPlaylist()
+        {
+            if (InCinema)
+            {
+                if (Cinema.Length > 0)
+                    ReplaceCinemaPlaylist(new EpisodeSource[0], archive: true, notice: "已清空分集表", undoable: true);
+            }
+            else if (sources.Count > 0)
+                ReplacePlaylist(new EpisodeSource[0], archive: true, undoNotice: "已清空分集表");
+        }
+
+        private void ChooseImportMode()
+        {
+            if (InCinema && !canControl)
+            {
+                ChooseCinemaFillFiles();
+                return;
+            }
+            if ((InCinema ? Cinema.Length : sources.Count) == 0)
+            {
+                ChooseVideos(0);
+                return;
+            }
+            ShowEpisodeChoices(Find<Button>("ImportFiles"),
+                BatchCinemaFillChoice(),
+                EpisodeChoice("AppendLocalFiles", "追加到末尾", () => ChooseVideos(0, append: true)),
+                EpisodeChoice("ReplaceLocalFiles", "替换整表", () => ChooseVideos(0)));
+        }
+
+        private MenuItem EpisodeChoice(string id, string text, Action apply, bool enabled = true)
+        {
+            var item = new MenuItem { Header = text, IsEnabled = enabled };
+            AutomationProperties.SetAutomationId(item, id);
+            item.Click += delegate { apply(); };
+            return item;
+        }
+
+        private void ShowEpisodeChoices(FrameworkElement button, params MenuItem[] choices)
+        {
+            var menu = new ContextMenu { Placement = PlacementMode.Bottom, PlacementTarget = button };
+            CinemaControls.Apply(menu);
+            if (trackShortcutMenu != null)
+                trackShortcutMenu(menu);
+            foreach (var choice in choices.Where(choice => choice != null))
+                menu.Items.Add(choice);
+            menu.IsOpen = true;
+        }
+
+        private void ClearEpisodeUndo()
+        {
+            undoEpisodeEdit = null;
+            Find<DockPanel>("EpisodeEditResult").Visibility = Visibility.Collapsed;
+        }
+
+        private void ShowEpisodeResult(string result, Action undo = null)
+        {
+            undoEpisodeEdit = undo;
+            Find<TextBlock>("EpisodeEditResultText").Text = result;
+            Find<Button>("UndoEpisodeEdit").Visibility = undo != null ? Visibility.Visible : Visibility.Collapsed;
+            Find<DockPanel>("EpisodeEditResult").Visibility = Visibility.Visible;
         }
 
         private void OpenPlaylistFile()
@@ -84,9 +163,9 @@ namespace TwinPlay
                 return;
             string notice = "已打开 " + opened.Length + " 格。";
             if (table != null)
-                ReplaceCinemaPlaylist(opened, archive: true, notice: notice);
-            else if (ReplacePlaylist(opened, archive: true))
-                SetEpisodeNotice(notice);
+                ReplaceCinemaPlaylist(opened, archive: true, notice: notice, undoable: true);
+            else
+                ReplacePlaylist(opened, archive: true, undoNotice: notice);
         }
 
         private void SavePlaylistFile()
@@ -116,10 +195,11 @@ namespace TwinPlay
             var menu = new ContextMenu
             {
                 Placement = PlacementMode.Relative, PlacementTarget = pane,
-                VerticalOffset = button.ActualHeight + 4, Width = pane.ActualWidth, FontSize = 13,
-                Style = (Style)window.FindResource("PlaylistHistoryMenu"),
-                ItemContainerStyle = (Style)window.FindResource("PlaylistHistoryEntry")
+                VerticalOffset = button.ActualHeight + 4, Width = pane.ActualWidth
             };
+            CinemaControls.Apply(menu);
+            if (trackShortcutMenu != null)
+                trackShortcutMenu(menu);
             AutomationProperties.SetName(menu, "分集表历史");
             if (!TryLibraryOperation("无法读取分集表历史。", () =>
             {
@@ -154,10 +234,10 @@ namespace TwinPlay
                         if (table != null)
                         {
                             if (CheckCinemaTable(table))
-                                ReplaceCinemaPlaylist(restored, archive: true, notice: notice);
+                                ReplaceCinemaPlaylist(restored, archive: true, notice: notice, undoable: true, archiveBefore: true);
                         }
-                        else if (ReplacePlaylist(restored, archive: false))
-                            SetEpisodeNotice(notice);
+                        else
+                            ReplacePlaylist(restored, archive: true, undoNotice: notice);
                     };
                     menu.Items.Add(item);
                 }
@@ -183,8 +263,9 @@ namespace TwinPlay
             }
         }
 
-        private void SetEpisodeNotice(string message, bool error = false)
+        private void SetEpisodeNotice(string message, bool error = false, bool cinemaUndoSuccess = false)
         {
+            showingCinemaUndoSuccess = cinemaUndoSuccess;
             var notice = Find<TextBlock>("EpisodeNotice");
             notice.Foreground = (Brush)window.FindResource(error ? "EpisodeError" : "Muted");
             notice.Text = message;

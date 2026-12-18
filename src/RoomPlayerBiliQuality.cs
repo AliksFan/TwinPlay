@@ -41,7 +41,6 @@ namespace TwinPlay
                 return;
             ShowPlaybackControls();
             var menu = NewMenu(biliQualityButton);
-            menu.BorderBrush = (Brush)mainWindow.FindResource("Line");
             AutomationProperties.SetName(menu, "B 站画质");
             biliQualityMenu = menu;
             PopulateBiliQualityMenu();
@@ -67,10 +66,13 @@ namespace TwinPlay
                 return;
             var browser = web;
             if (options.Any(option => option.Login))
-                AddMenuItem(menu, "高画质需要登录 B 站，请查看右上角账号管理。", null);
+                HintAccountLogin("B 站");
             foreach (var option in options.OrderBy(option => option.Id == 0))
             {
-                var label = string.IsNullOrEmpty(option.Badge) ? option.Label : option.Label + "   ·   " + option.Badge;
+                var badge = option.Badge ?? "";
+                bool membership = badge.Contains("会员") || badge.IndexOf("VIP", StringComparison.OrdinalIgnoreCase) >= 0;
+                var suffix = option.Login ? "未登录" : membership ? "需会员" : option.Disabled ? "当前视频不支持" : badge;
+                var label = suffix.Length == 0 ? option.Label : option.Label + " · " + suffix;
                 Action select = option.Login || option.Disabled || pendingWebQuality.HasValue
                     ? null : (Action)(() => SelectBiliQuality(browser, option.Id));
                 var item = AddMenuItem(menu, label, select);
@@ -88,7 +90,10 @@ namespace TwinPlay
             {
                 item.IsChecked = item.Tag is int && selected == (int)item.Tag;
                 item.FontWeight = item.IsChecked ? FontWeights.SemiBold : FontWeights.Normal;
-                item.Foreground = item.IsChecked ? (Brush)mainWindow.FindResource("CinemaAccent") : biliQualityMenu.Foreground;
+                if (item.IsChecked)
+                    item.Foreground = (Brush)mainWindow.FindResource("CinemaAccent");
+                else
+                    item.ClearValue(Control.ForegroundProperty);
             }
         }
 
@@ -133,7 +138,7 @@ namespace TwinPlay
                 var requested = pendingWebQuality.Value;
                 bool confirmed = ConfirmsQuality(webQuality, requested);
                 if (sample.QualityDispatch == "unavailable")
-                    webQualityFeedback = "当前片源无法选择此画质。";
+                    webQualityFeedback = "当前视频不支持此清晰度。";
                 else if (confirmed)
                 {
                     RoomLog.Write(string.Format(CultureInfo.InvariantCulture,

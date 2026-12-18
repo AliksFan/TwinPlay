@@ -122,12 +122,17 @@ namespace TwinPlay
 
         public static void Write(string message)
         {
+            WriteAt(DateTimeOffset.Now, message);
+        }
+
+        public static void WriteAt(DateTimeOffset observed, string message)
+        {
             try
             {
                 lock (Gate)
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(Pathname));
-                    File.AppendAllText(Pathname, DateTimeOffset.Now.ToString("o") + " " + message + Environment.NewLine,
+                    File.AppendAllText(Pathname, observed.ToString("o") + " " + message + Environment.NewLine,
                         Encoding.UTF8);
                 }
             }

@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace TwinPlay
 {
@@ -16,7 +18,7 @@ namespace TwinPlay
         private sealed class AccountRow
         {
             public TextBlock Status, Identity;
-            public Button Official;
+            public Button Official, SignOut;
             public bool PreviouslySignedIn;
         }
 
@@ -25,8 +27,8 @@ namespace TwinPlay
             bilibiliAccount = new BilibiliAccount(window, player.CaptureBilibiliAccountRefresh);
             douyinAccount = new DouyinAccount(window, shortFeedMount);
             accountsPanel = player.CreateViewingFlyout("账号管理", "CloseAccounts", showTitle: true);
-            bilibiliRow = AddAccountRow("B 站", "Bilibili", OpenOfficialBilibili);
-            douyinRow = AddAccountRow("抖音", "Douyin", OpenOfficialDouyin);
+            bilibiliRow = AddAccountRow("B 站", "Bilibili", true);
+            douyinRow = AddAccountRow("抖音", "Douyin", false);
             bilibiliAccount.Changed += UpdatePlatformAccounts;
             douyinAccount.Changed += UpdatePlatformAccounts;
             Get<Button>("ShowAccounts").Click += delegate
@@ -39,7 +41,7 @@ namespace TwinPlay
             UpdatePlatformAccounts();
         }
 
-        private AccountRow AddAccountRow(string platform, string id, Action open)
+        private AccountRow AddAccountRow(string platform, string id, bool bilibili)
         {
             var top = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
             var status = new TextBlock { Foreground = Muted, VerticalAlignment = VerticalAlignment.Center };
@@ -51,15 +53,25 @@ namespace TwinPlay
             var identity = new TextBlock { Margin = new Thickness(0, 3, 0, 5), TextWrapping = TextWrapping.Wrap, Foreground = Muted };
             AutomationProperties.SetAutomationId(identity, id + "AccountIdentity");
             accountsPanel.Children.Add(identity);
-            var official = new Button
+            var actions = new WrapPanel();
+            var official = AddAccountButton(actions, id + "OfficialAccount", "", () => OpenPlatformLogin(bilibili));
+            var signOut = AddAccountButton(actions, id + "SignOut", "退出登录", () => SignOutPlatform(bilibili));
+            AutomationProperties.SetName(signOut, platform + " · 退出登录");
+            accountsPanel.Children.Add(actions);
+            return new AccountRow { Status = status, Identity = identity, Official = official, SignOut = signOut };
+        }
+
+        private Button AddAccountButton(Panel actions, string id, string label, Action click)
+        {
+            var button = new Button
             {
-                Style = (Style)window.FindResource("PlayerButton"), HorizontalAlignment = HorizontalAlignment.Left,
-                Margin = new Thickness(0, 4, 0, 6)
+                Content = label, Style = (Style)window.FindResource("PlayerButton"),
+                Margin = new Thickness(0, 4, 8, 6)
             };
-            AutomationProperties.SetAutomationId(official, id + "OfficialAccount");
-            official.Click += delegate { open(); };
-            accountsPanel.Children.Add(official);
-            return new AccountRow { Status = status, Identity = identity, Official = official };
+            AutomationProperties.SetAutomationId(button, id);
+            button.Click += delegate { click(); };
+            actions.Children.Add(button);
+            return button;
         }
 
         private void UpdatePlatformAccounts()
@@ -73,7 +85,10 @@ namespace TwinPlay
             var button = Get<Button>("ShowAccounts");
             var label = ready ? "账号管理，两个平台均已登录" : "账号管理";
             AutomationProperties.SetName(button, label);
-            button.ToolTip = label;
+            if (Get<FrameworkElement>("AccountsLoginMark").Visibility != Visibility.Visible)
+                button.ToolTip = label;
+            RefreshSocialSessions(bili, douyin);
+            UpdateShortAccounts(bili, douyin);
         }
 
         private static void UpdateAccountRow(AccountRow row, PlatformAccountStatus account, string platform)
@@ -85,8 +100,8 @@ namespace TwinPlay
                 account == null ? "正在确认…" : "暂时无法确认";
             row.Identity.Text = signedIn ? AccountIdentity(account) : "";
             row.Identity.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
-            row.Official.Content = signedIn ? "在官方页面切换账号或退出" : signedOut && row.PreviouslySignedIn ?
-                "前往官方页面重新登录" : "前往官方页面登录";
+            row.Official.Content = signedIn ? "切换账号" : row.PreviouslySignedIn ? "重新登录" : "登录";
+            row.SignOut.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
             AutomationProperties.SetName(row.Official, platform + " · " + row.Official.Content);
         }
 
@@ -105,17 +120,107 @@ namespace TwinPlay
             return lines.Count == 0 ? "平台暂未提供账号名或 UID。" : string.Join("\n", lines);
         }
 
-        private void OpenOfficialBilibili()
+        private void OpenPlatformLogin(bool bilibili)
         {
-            var status = bilibiliAccount.Status;
-            BilibiliLoginWindow.Show(window, status != null && status.SignedIn);
+            string previous;
+            try { previous = PlatformWebProfiles.Current(bilibili); }
+            catch (IOException) { ShowFeedback("无法读取 TwinPlay 网页资料。请检查资料目录后重试。", true); return; }
+            catch (UnauthorizedAccessException) { ShowFeedback("无法读取 TwinPlay 网页资料。请检查资料目录后重试。", true); return; }
+
+            SetSocialSessionPending(bilibili, true);
+            try
+            {
+                var confirmed = PlatformLoginWindow.Show(window, bilibili, player.OnWebShortcut);
+                if (confirmed != null)
+                    ApplyPlatformSession(bilibili, previous, confirmed);
+            }
+            finally { SetSocialSessionPending(bilibili, false); }
         }
 
-        private void OpenOfficialDouyin()
+        private bool ConfirmPlatformSignOut(bool bilibili)
         {
-            douyinAccount.OpenOfficial();
-            RefreshDouyinShortFeeds();
-            douyinAccount.Refresh(true);
+            string platform = bilibili ? "B 站" : "抖音";
+            var content = new StackPanel { Margin = new Thickness(20), Resources = window.Resources };
+            content.Children.Add(new TextBlock
+            {
+                Text = "退出 " + platform + "？", FontSize = 17, FontWeight = FontWeights.SemiBold
+            });
+            content.Children.Add(new TextBlock
+            {
+                Text = "TwinPlay 将退出本机的" + platform + "账号，并重新准备该平台的视频。",
+                Margin = new Thickness(0, 8, 0, 16), TextWrapping = TextWrapping.Wrap, Foreground = Muted
+            });
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            content.Children.Add(actions);
+            var dialog = new Window
+            {
+                Owner = window, Title = "退出 " + platform, Content = content, Width = 362,
+                Background = window.Background, Foreground = window.Foreground, ShowInTaskbar = false,
+                ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                SizeToContent = SizeToContent.Height
+            };
+            ViewerFocus.EnableModalNavigation(dialog);
+            dialog.SourceInitialized += delegate
+            {
+                UseDarkTitleBar(new System.Windows.Interop.WindowInteropHelper(dialog).Handle);
+            };
+            string id = bilibili ? "Bilibili" : "Douyin";
+            var cancel = AddAccountButton(actions, id + "CancelSignOut", "取消", () => dialog.DialogResult = false);
+            cancel.IsDefault = cancel.IsCancel = true;
+            dialog.Loaded += delegate { cancel.Focus(); };
+            var confirm = AddAccountButton(actions, id + "ConfirmSignOut", "退出 " + platform, () => dialog.DialogResult = true);
+            confirm.Foreground = (System.Windows.Media.Brush)window.FindResource("EpisodeError");
+            return dialog.ShowDialog() == true;
+        }
+
+        private void SignOutPlatform(bool bilibili)
+        {
+            if (!ConfirmPlatformSignOut(bilibili) || closing)
+                return;
+            SetSocialSessionPending(bilibili, true);
+            try
+            {
+                string previous = PlatformWebProfiles.Current(bilibili);
+                PlatformWebProfiles.Select(bilibili, PlatformWebProfiles.NewProfile(bilibili));
+                ApplyPlatformSession(bilibili, previous, new PlatformAccountStatus { Outcome = "signed-out" });
+            }
+            catch (IOException) { ShowFeedback("退出未完成。请检查 TwinPlay 网页资料目录后重试。", true); }
+            catch (UnauthorizedAccessException) { ShowFeedback("退出未完成。请检查 TwinPlay 网页资料目录后重试。", true); }
+            finally { SetSocialSessionPending(bilibili, false); }
+        }
+
+        private void ApplyPlatformSession(bool bilibili, string previous, PlatformAccountStatus confirmed)
+        {
+            // The profile pointer has committed. Invalidate this platform before publishing the new identity.
+            ApplyShortAccountSession(bilibili, confirmed);
+            if (bilibili)
+                bilibiliAccount.SetSession(confirmed);
+            else
+                douyinAccount.SetSession(confirmed);
+            OnSocialSessionChanged(bilibili);
+            player.RefreshPlatformSession(bilibili);
+            RetirePlatformProfile(bilibili, previous);
+        }
+
+        private async void RetirePlatformProfile(bool bilibili, string previous)
+        {
+            if (string.IsNullOrEmpty(previous))
+                return; // The legacy default profile can still serve the other platform.
+            using (var view = new WebView2 { Width = 1, Height = 1, Focusable = false })
+            {
+                shortFeedMount.Children.Add(view);
+                try
+                {
+                    var environment = await (bilibili ? BilibiliBrowser.GetEnvironmentAsync() : DouyinWebView.GetAccountEnvironmentAsync());
+                    if (closing)
+                        return;
+                    await view.EnsureCoreWebView2Async(environment, PlatformWebProfiles.Options(environment, previous));
+                    if (!closing)
+                        PlatformWebProfiles.Delete(view.CoreWebView2.Profile);
+                }
+                catch (Exception error) { RoomLog.Write("PLATFORM_PROFILE_RETIRE " + error.GetType().Name); }
+                finally { shortFeedMount.Children.Remove(view); }
+            }
         }
     }
 }

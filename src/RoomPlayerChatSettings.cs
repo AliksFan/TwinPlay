@@ -20,7 +20,7 @@ namespace TwinPlay
             var preferences = Chat.Preferences;
             chatSettingsPage = Find<StackPanel>("ChatSettingsPage");
             var settings = Find<Button>("ChatSettings");
-            settings.Click += delegate { ShowSettingsPage(chatSettingsPage, "消息显示", settings, backMore); };
+            settings.Click += delegate { ShowSettingsPage(chatSettingsPage, "聊天与显示", settings); };
             AddChatRange("字号（px）", "ChatSize", RoomChatPreferences.MinFontSize, RoomChatPreferences.MaxFontSize,
                 preferences.FontSize, value => preferences.FontSize = value);
             AddChatRange("停留时间（秒）", "ChatLifetime", RoomChatPreferences.MinLifetime, RoomChatPreferences.MaxLifetime,
@@ -42,16 +42,19 @@ namespace TwinPlay
 
         private void AddChatRange(string label, string key, int minimum, int maximum, int value, Action<int> select)
         {
-            var title = new TextBlock { Text = label, Margin = new Thickness(0, 3, 0, 3), FontSize = 13 };
-            chatSettingsPage.Children.Add(title);
             var row = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var title = new TextBlock
+            {
+                Text = label, FontSize = 13, Width = 104, VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(title, Dock.Left);
+            row.Children.Add(title);
             var slider = new Slider
             {
                 Minimum = minimum, Maximum = maximum, Value = value,
                 TickFrequency = 1, SmallChange = 1, LargeChange = 1, IsSnapToTickEnabled = true,
                 IsMoveToPointEnabled = true, Style = (Style)mainWindow.FindResource("PlaybackSlider"),
-                Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
-                Focusable = true, IsTabStop = true, TabIndex = 0
+                Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center
             };
             var input = new TextBox
             {
@@ -59,6 +62,7 @@ namespace TwinPlay
                 VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Center,
                 Padding = new Thickness(4, 0, 4, 0), TabIndex = 1
             };
+            InputMethod.SetIsInputMethodEnabled(input, true);
             var hint = string.Format(CultureInfo.InvariantCulture, "输入 {0}–{1} 之间的整数", minimum, maximum);
             input.ToolTip = hint;
             AutomationProperties.SetAutomationId(slider, key);
@@ -67,10 +71,17 @@ namespace TwinPlay
             AutomationProperties.SetLabeledBy(input, title);
             AutomationProperties.SetHelpText(input, hint);
             DockPanel.SetDock(input, Dock.Right);
-            KeyboardNavigation.SetTabNavigation(row, KeyboardNavigationMode.Local);
             row.Children.Add(input);
             row.Children.Add(slider);
             chatSettingsPage.Children.Add(row);
+            var validation = new TextBlock
+            {
+                Text = hint, Foreground = Brushes.LightPink, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 5), Visibility = Visibility.Collapsed
+            };
+            AutomationProperties.SetAutomationId(validation, key + "Validation");
+            AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
+            chatSettingsPage.Children.Add(validation);
 
             bool editing = false;
             Action syncInput = () => input.Text = ((int)slider.Value).ToString(CultureInfo.InvariantCulture);
@@ -84,14 +95,20 @@ namespace TwinPlay
             input.TextChanged += delegate
             {
                 int typed;
-                if (!RoomChatPreferences.TryReadOption(input.Text, minimum, maximum, out typed))
+                bool valid = RoomChatPreferences.TryReadOption(input.Text, minimum, maximum, out typed);
+                validation.Visibility = valid ? Visibility.Collapsed : Visibility.Visible;
+                if (!valid)
                     return;
                 // Keep partially entered text and the selection intact until editing ends.
                 editing = true;
                 try { slider.Value = typed; }
                 finally { editing = false; }
             };
-            input.LostKeyboardFocus += delegate { syncInput(); };
+            input.LostKeyboardFocus += delegate
+            {
+                if (validation.Visibility == Visibility.Collapsed)
+                    syncInput();
+            };
             input.PreviewKeyDown += delegate(object sender, KeyEventArgs args)
             {
                 if (Keyboard.Modifiers != ModifierKeys.None)
@@ -99,7 +116,11 @@ namespace TwinPlay
                 switch (args.Key)
                 {
                     case Key.Enter:
-                        syncInput();
+                        if (validation.Visibility == Visibility.Collapsed)
+                        {
+                            syncInput();
+                            ViewerFocus.ReturnToSurface(input);
+                        }
                         break;
                     case Key.Up:
                     case Key.Down:

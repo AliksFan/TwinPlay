@@ -60,32 +60,30 @@ namespace TwinPlay
             body.Children.Add(toggle);
             danmakuControls.Add("enabled", toggle);
 
-            AddDanmakuHeading(body, "按类型过滤");
-            var filters = new WrapPanel();
-            body.Children.Add(filters);
-            AddDanmakuCheck(filters, "scroll", "滚动");
-            AddDanmakuCheck(filters, "fixed", "固定");
-            AddDanmakuCheck(filters, "color", "彩色");
-            AddDanmakuCheck(filters, "special", "高级");
-
-            AddDanmakuHeading(body, "显示");
-            AddDanmakuSlider(body, "area", "显示区域", true);
             AddDanmakuSlider(body, "opacity", "不透明度", false);
             AddDanmakuSlider(body, "size", "字号", false);
             AddDanmakuSlider(body, "speed", "速度", true);
+            AddDanmakuSlider(body, "area", "显示区域", true);
+
+            AddDanmakuHeading(body, "过滤");
+            var filters = new WrapPanel();
+            body.Children.Add(filters);
+            AddDanmakuCheck(filters, "scroll", "隐藏滚动");
+            AddDanmakuCheck(filters, "fixed", "隐藏固定");
+            AddDanmakuCheck(filters, "color", "隐藏彩色");
+            AddDanmakuCheck(filters, "special", "隐藏高级弹幕");
+
+            var pages = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+            body.Children.Add(pages);
+            AddDanmakuPage(pages, "keywords", "屏蔽词");
+            AddDanmakuPage(pages, "sync", "打开屏蔽列表");
+            AddDanmakuPage(pages, "advanced", "更多设置");
 
             var checks = new WrapPanel();
             body.Children.Add(checks);
             AddDanmakuCheck(checks, "scale", "随屏缩放");
             AddDanmakuCheck(checks, "subtitles", "防挡字幕");
             AddDanmakuCheck(checks, "shield", "智能防挡");
-
-            AddDanmakuHeading(body, "官方设置");
-            var pages = new WrapPanel();
-            body.Children.Add(pages);
-            AddDanmakuPage(pages, "keywords", "屏蔽词");
-            AddDanmakuPage(pages, "sync", "同步屏蔽列表");
-            AddDanmakuPage(pages, "advanced", "高级设置");
 
             danmakuStatus = new TextBlock { Foreground = (Brush)mainWindow.FindResource("Muted"),
                 FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 3) };
@@ -115,7 +113,7 @@ namespace TwinPlay
         private void AddDanmakuCheck(Panel panel, string id, string label)
         {
             var check = new CheckBox { Content = label, Foreground = mainWindow.Foreground,
-                FontSize = 13, Height = 31, Margin = new Thickness(0, 0, 10, 0), VerticalContentAlignment = VerticalAlignment.Center };
+                FontSize = 13, Height = 26, Margin = new Thickness(0, 0, 8, 0), VerticalContentAlignment = VerticalAlignment.Center };
             AutomationProperties.SetName(check, label);
             AutomationProperties.SetAutomationId(check, "Danmaku_" + id);
             RoutedEventHandler changed = delegate
@@ -158,8 +156,7 @@ namespace TwinPlay
         private void AddDanmakuPage(Panel panel, string id, string label)
         {
             var button = DanmakuButton(label, "Danmaku_" + id, label);
-            button.Click += async delegate { await OpenOfficialDanmakuPage(id); };
-            danmakuControls.Add(id, button);
+            button.Click += delegate { OpenWorkSocial("danmaku-" + id, button); };
             panel.Children.Add(button);
         }
 
@@ -171,7 +168,6 @@ namespace TwinPlay
             SetDanmakuFeedback(null);
             UpdateDanmakuPanel(null, waiting: true);
             danmakuPanel.Visibility = Visibility.Visible;
-            danmakuClose.Focus();
             webSampleAfter = 0;
         }
 
@@ -181,7 +177,7 @@ namespace TwinPlay
                 return;
             danmakuPanel.Visibility = Visibility.Collapsed;
             if (returnToMore)
-                ToggleMore(danmakuButton);
+                ToggleMore();
             ShowPlaybackControls();
         }
 
@@ -257,15 +253,15 @@ namespace TwinPlay
                     {
                         var position = value == null ? null : value.Position;
                         range.Value = position ?? 0;
-                        danmakuValues[pair.Key].Text = position.HasValue ? value.Label : "—";
+                        var label = danmakuValues[pair.Key];
+                        label.Text = position.HasValue ? value.Label : "—";
+                        label.ToolTip = reason;
+                        AutomationProperties.SetHelpText(label, reason ?? "");
                     }
                 }
                 string description = waiting ? status : unavailable ?? DefaultDanmakuStatus;
                 if (unavailable == null && unavailableLabels.Count != 0)
                     description += " 当前不可用：" + string.Join("、", unavailableLabels) + "。";
-                BilibiliDanmakuOption sync;
-                if (options != null && options.TryGetValue("sync", out sync) && sync.Unavailable != null)
-                    description += " " + sync.Unavailable + "。";
                 if (danmakuStatus.Text != description)
                     danmakuStatus.Text = description;
             }
@@ -317,22 +313,6 @@ namespace TwinPlay
                 if (!applied)
                     SetDanmakuFeedback("官方播放器未确认刚才的修改，请重试。");
                 webSampleAfter = 0;
-            }
-        }
-
-        private async Task OpenOfficialDanmakuPage(string id)
-        {
-            var browser = web;
-            await FlushDanmakuEdits();
-            if (browser == null || browser != web || browser.Settings || browser.RuntimeVersion == null ||
-                browser.Error != null || !danmakuPanel.IsVisible)
-                return;
-            ToggleWebSettings();
-            if (!await browser.EditDanmakuAsync(id, null) && web == browser && browser.Settings)
-            {
-                ToggleWebSettings();
-                OpenDanmaku();
-                SetDanmakuFeedback("当前官方页面没有打开此项，请重试。");
             }
         }
     }

@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -16,16 +17,20 @@ namespace TwinPlay
         private static readonly Brush SwitchOnThumb = new SolidColorBrush(Color.FromRgb(29, 48, 40));
         private StackPanel settingsHome, settingsOptions, introPage, offsetPage, biliSettingsGroup;
         private ScrollViewer settingsScroll;
-        private TextBlock settingsTitle, rateValue, skipValue, offsetValue, subtitleValue, danmakuValue, introValidation;
+        private TextBlock settingsTitle, playbackSettingsTitle, rateValue, skipValue, offsetValue, subtitleValue, danmakuValue, introValidation;
         private Button backMore, closeMore, rateButton, autoAdvance, skipSettings, subtitles, offsetSettings, saveIntro;
         private Border autoAdvanceTrack;
         private Ellipse autoAdvanceThumb;
         private TextBox introDuration;
+        private TextBlock manualOffsetReason;
+        private double settingsPanelWidth;
         private StackPanel settingsPage;
         private Button settingsFrom;
+        private double settingsHomeScroll, settingsClosedScroll;
 
         private void InitializeSettings()
         {
+            settingsPanelWidth = morePanel.Width;
             settingsHome = Find<StackPanel>("SettingsHome");
             settingsOptions = Find<StackPanel>("SettingsOptions");
             introPage = Find<StackPanel>("IntroSettingsPage");
@@ -34,6 +39,7 @@ namespace TwinPlay
             settingsPage = settingsHome;
             settingsScroll = Find<ScrollViewer>("SettingsScroll");
             settingsTitle = Find<TextBlock>("SettingsTitle");
+            playbackSettingsTitle = Find<TextBlock>("PlaybackSettingsTitle");
             backMore = Find<Button>("BackMore");
             closeMore = Find<Button>("CloseMore");
             rateButton = Find<Button>("PlaybackRate");
@@ -48,15 +54,20 @@ namespace TwinPlay
             rateValue = Find<TextBlock>("PlaybackRateValue");
             skipValue = Find<TextBlock>("SkipSettingsValue");
             offsetValue = Find<TextBlock>("OffsetSettingsValue");
+            manualOffsetReason = Find<TextBlock>("ManualOffsetReason");
             subtitleValue = Find<TextBlock>("SubtitlesValue");
             danmakuValue = Find<TextBlock>("DanmakuValue");
             introValidation = Find<TextBlock>("IntroValidation");
 
             moreButton.Click += delegate { ToggleMore(); };
-            closeMore.Click += delegate { CloseMore(moreButton); };
+            closeMore.Click += delegate { CloseMore(); };
             backMore.Click += delegate { BackOrCloseSettings(); };
             rateButton.Click += delegate { OpenRateSettings(); };
-            autoAdvance.Click += delegate { RequestRoomControl(PlaybackAction.SetAutoAdvance, state.AutoAdvance ? 0 : 1); };
+            autoAdvance.Click += delegate
+            {
+                if (autoAdvance.IsEnabled)
+                    RequestRoomControl(PlaybackAction.SetAutoAdvance, state.AutoAdvance ? 0 : 1);
+            };
             skipSettings.Click += delegate { OpenIntroSettings(); };
             saveIntro.Click += delegate { SaveIntroSettings(); };
             introDuration.KeyDown += delegate(object sender, KeyEventArgs args)
@@ -71,18 +82,20 @@ namespace TwinPlay
             offsetSettings.Click += delegate
             {
                 ResetOffsetInput();
-                ShowSettingsPage(offsetPage, "个人偏移", offsetSettings, offsetInput);
+                ShowSettingsPage(offsetPage, "对齐我的画面", offsetSettings,
+                    ManualOffsetUnavailable == null ? offsetInput : null);
                 offsetInput.SelectAll();
             };
+            InitializeAudioTracks();
             InitializeChatSettings();
             InitializeShortcuts();
         }
 
-        private void ToggleMore(Control focus = null)
+        private void ToggleMore()
         {
             if (morePanel.IsVisible)
             {
-                CloseMore(moreButton);
+                CloseMore();
                 return;
             }
             CloseViewingFlyout();
@@ -91,61 +104,92 @@ namespace TwinPlay
             sidebar.Visibility = Visibility.Collapsed;
             CloseVolumeFlyout();
             morePanel.Visibility = Visibility.Visible;
-            ShowSettingsHome(focus ?? closeMore);
+            Chat.SetPreview(settingsPage == chatSettingsPage);
+            RestoreSettingsScroll(settingsClosedScroll);
+            UpdateAudioTracks();
         }
 
-        private void CloseMore(Control focus = null)
+        private void CloseMore()
         {
             if (!morePanel.IsVisible)
                 return;
+            var focused = Keyboard.FocusedElement as DependencyObject;
+            if (ViewerFocus.IsEditor(focused) && ViewerFocus.Within(focused, settingsPage))
+                ViewerFocus.ReturnToSurface(focused);
+            if (listeningSlot != null)
+                SelectShortcutSlot(null);
+            settingsClosedScroll = settingsScroll.VerticalOffset;
+            Chat.SetPreview(false);
             morePanel.Visibility = Visibility.Collapsed;
-            ShowSettingsHome();
-            if (focus != null)
-                focus.Focus();
             ShowPlaybackControls();
         }
 
         private void BackOrCloseSettings()
         {
             if (settingsPage == settingsHome)
-                CloseMore(moreButton);
+                CloseMore();
             else
-                ShowSettingsHome(settingsFrom != null && settingsFrom.IsEnabled && settingsFrom.Visibility == Visibility.Visible
-                    ? settingsFrom : closeMore);
+                ShowSettingsHome();
         }
 
-        private void ShowSettingsHome(Control focus = null)
+        private void ShowSettingsHome()
         {
-            ShowSettingsPage(settingsHome, "观看设置", null, focus);
+            ShowSettingsPage(settingsHome, "观看设置", null);
             settingsOptions.Children.Clear();
+            settingsClosedScroll = settingsHomeScroll;
+            RestoreSettingsScroll(settingsHomeScroll);
         }
 
-        private void ShowSettingsPage(StackPanel page, string title, Button from, Control focus = null)
+        private void RestoreSettingsScroll(double position)
         {
-            if (settingsPage != page)
+            if (!morePanel.IsVisible)
+                return;
+            var page = settingsPage;
+            settingsScroll.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (morePanel.IsVisible && settingsPage == page)
+                    settingsScroll.ScrollToVerticalOffset(position);
+            }));
+        }
+
+        private void ShowSettingsPage(StackPanel page, string title, Button from, TextBox editor = null)
+        {
+            var focused = Keyboard.FocusedElement as DependencyObject;
+            if (settingsPage != page && ViewerFocus.IsEditor(focused) && ViewerFocus.Within(focused, settingsPage))
+                ViewerFocus.ReturnToSurface(focused);
+            bool changedPage = settingsPage != page;
+            if (changedPage)
+            {
+                if (settingsPage == settingsHome)
+                    settingsHomeScroll = settingsScroll.VerticalOffset;
                 settingsPage.Visibility = Visibility.Collapsed;
+            }
             if (settingsPage == shortcutPage && page != shortcutPage && listeningSlot != null)
                 SelectShortcutSlot(null);
             settingsPage = page;
             Chat.SetPreview(page == chatSettingsPage);
+            if (page != chatSettingsPage)
+                morePanel.Width = page == shortcutPage ? 386 : settingsPanelWidth;
             settingsFrom = from;
             settingsTitle.Text = title;
             backMore.Visibility = from == null ? Visibility.Collapsed : Visibility.Visible;
             page.Visibility = Visibility.Visible;
             shortcutStatus.Visibility = page == shortcutPage ? Visibility.Visible : Visibility.Collapsed;
-            settingsScroll.ScrollToTop();
+            if (changedPage)
+                settingsScroll.ScrollToTop();
             status.Visibility = page == offsetPage || page == settingsOptions && from == subtitles
                 ? Visibility.Visible : Visibility.Collapsed;
-            if (focus != null)
-                focus.Focus();
+            if (editor != null && !editor.IsReadOnly)
+                editor.Focus();
         }
 
         private void OpenSettingsOptions(string title, Button from)
         {
-            ShowSettingsPage(settingsOptions, title, from, backMore);
+            ShowSettingsPage(settingsOptions, title, from);
         }
 
-        private void AddSettingsOption(string text, Action select, bool selected = false, string automationId = null)
+        private void AddSettingsOption(string text, Action select, bool selected = false, string automationId = null,
+            bool stayOpen = false, bool updateSelection = true)
         {
             if (select == null)
             {
@@ -175,8 +219,20 @@ namespace TwinPlay
                 AutomationProperties.SetAutomationId(button, automationId);
             button.Click += delegate
             {
-                BackOrCloseSettings();
+                if (!stayOpen)
+                    BackOrCloseSettings();
                 select();
+                if (stayOpen && updateSelection)
+                    foreach (var choice in settingsOptions.Children.OfType<Button>())
+                    {
+                        bool active = choice == button;
+                        ((TextBlock)choice.Content).Text = AutomationProperties.GetName(choice) + (active ? "　✓" : "");
+                        if (active)
+                            choice.Background = (Brush)mainWindow.FindResource("SettingsSelected");
+                        else
+                            choice.ClearValue(Control.BackgroundProperty);
+                        AutomationProperties.SetItemStatus(choice, active ? "当前选项" : "");
+                    }
             };
             settingsOptions.Children.Add(button);
         }
@@ -234,46 +290,67 @@ namespace TwinPlay
             }
         }
 
+        private void UpdateSkipSetting()
+        {
+            var keys = ShortcutKeys(PlayerShortcut.SkipIntro);
+            var durationLabel = state == null ? "—" : state.SkipIntroSeconds.ToString(CultureInfo.InvariantCulture) + " 秒";
+            var label = (keys.Length == 0 ? "未绑定" : keys) + " · " + durationLabel;
+            if (skipValue.Text == label)
+                return;
+            skipValue.Text = label;
+            AutomationProperties.SetName(skipSettings, "跳片头时长 " + label);
+        }
+
         private void UpdateSettings(bool media)
         {
+            playbackSettingsTitle.Text = inRoom ? "全房播放" : "播放";
             bool sharedControls = state != null && !holdingForSolo;
-            rateButton.IsEnabled = autoAdvance.IsEnabled = sharedControls && canControl;
-            skipSettings.IsEnabled = sharedControls;
+            rateButton.IsEnabled = sharedControls && canControl && (!IsShortVideo || duration > 0);
+            autoAdvance.IsEnabled = sharedControls && canControl && !IsShortVideo && (!inRoom || roomHost);
+            skipSettings.IsEnabled = sharedControls && canControl && !IsShortVideo;
+            rateButton.Visibility = rateButton.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            autoAdvance.Visibility = autoAdvance.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            skipSettings.Visibility = skipSettings.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            playbackSettingsTitle.Visibility = rateButton.IsEnabled || autoAdvance.IsEnabled || skipSettings.IsEnabled
+                ? Visibility.Visible : Visibility.Collapsed;
             string rate = RateLabel(state == null ? 1 : state.Rate);
             if (rateValue.Text != rate)
             {
                 rateValue.Text = rate;
                 AutomationProperties.SetName(rateButton, "播放倍速 " + rate);
             }
-            string skip = state == null ? "—" : state.SkipIntroSeconds.ToString(CultureInfo.InvariantCulture) + " 秒";
-            if (skipValue.Text != skip)
-            {
-                skipValue.Text = skip;
-                AutomationProperties.SetName(skipSettings, "跳片头时长 " + skip);
-            }
+            UpdateSkipSetting();
 
             bool advances = state != null && state.AutoAdvance;
-            autoAdvance.Visibility = IsShortVideo ? Visibility.Collapsed : Visibility.Visible;
             autoAdvanceTrack.Background = advances ? (Brush)mainWindow.FindResource("CinemaAccent") : SwitchOff;
             autoAdvanceThumb.Fill = advances ? SwitchOnThumb : Brushes.White;
             autoAdvanceThumb.HorizontalAlignment = advances ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             AutomationProperties.SetName(autoAdvance, advances ? "自动连播 · 开" : "自动连播 · 关");
 
-            bool offsetAvailable = inRoom && !IsShortVideo && source != null && !holdingForSolo;
-            offsetSettings.IsEnabled = offsetAvailable;
-            offsetSettings.ToolTip = offsetAvailable ? null : "加入房间并选择本机片源后可以调整。";
-            offsetValue.Text = offsetAvailable ? SignedOffset(PersonalOffset) + " 秒" : "—";
+            string offsetReason = ManualOffsetUnavailable;
+            bool offsetAvailable = offsetReason == null;
+            bool showOffset = inRoom && !IsShortVideo && !holdingForSolo;
+            offsetSettings.Visibility = showOffset ? Visibility.Visible : Visibility.Collapsed;
+            offsetInput.IsEnabled = applyOffset.IsEnabled = resetOffset.IsEnabled = offsetAvailable;
+            Find<StackPanel>("ManualOffsetActions").Visibility = offsetAvailable ? Visibility.Visible : Visibility.Collapsed;
+            offsetValue.Text = offsetAvailable ? SignedOffset(PersonalOffset) + " 秒" :
+                !inRoom ? "加入房间后可用" : "暂不可用";
+            if (manualOffsetReason.Text != (offsetReason ?? ""))
+            {
+                manualOffsetReason.Text = offsetReason ?? "";
+                manualOffsetReason.Visibility = offsetAvailable ? Visibility.Collapsed : Visibility.Visible;
+            }
+            UpdateAudioTracks();
             subtitles.IsEnabled = media && (player != null || web != null);
+            subtitles.Visibility = subtitles.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
             subtitleValue.Text = subtitles.IsEnabled ? CurrentSubtitleLabel() : "—";
             bool biliSource = source != null && source.IsWeb;
             biliSettingsGroup.Visibility = biliSource ? Visibility.Visible : Visibility.Collapsed;
             danmakuValue.Text = danmakuObserved.HasValue ? (danmakuObserved.Value ? "开启" : "关闭") : "—";
-            if (settingsPage == introPage)
+            if (settingsPage == introPage && skipSettings.IsEnabled)
                 UpdateIntroAccess();
-            else if (settingsPage == offsetPage && !offsetAvailable ||
-                settingsFrom == subtitles && !subtitles.IsEnabled ||
-                settingsFrom == rateButton && !rateButton.IsEnabled)
-                ShowSettingsHome(closeMore);
+            else if (settingsFrom != null && settingsFrom.Visibility != Visibility.Visible)
+                ShowSettingsHome();
         }
     }
 }

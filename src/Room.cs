@@ -94,6 +94,58 @@ namespace TwinPlay
 
         public EpisodePlaylist HostPlaylistForJoin() { return playlists[HostId].PublicOnly(); }
 
+        public Room CreateHostedCopy(string name, bool defaultControl, PlaybackState displayed)
+        {
+            var copy = new Room(HostId, name, playlists[HostId], displayed, new RoomSettings(defaultCanControl: defaultControl))
+            {
+                Playback = displayed.WithViewing(null),
+                mode = mode,
+                modeStartedEpisodeRun = modeStartedEpisodeRun,
+                cinema = cinema,
+                lastCinemaEntryId = lastCinemaEntryId,
+                cinemaFinished = cinemaFinished,
+                handledEnd = handledEnd,
+                shortVideo = shortVideo,
+                shortCursor = shortCursor,
+                lastShortLeader = lastShortLeader,
+                savedShortPlayback = savedShortPlayback,
+                savedLongPlayback = savedLongPlayback,
+                savedLongMode = savedLongMode,
+                savedCinemaFinished = savedCinemaFinished
+            };
+            copy.shortHistory.AddRange(shortHistory);
+            foreach (var pair in shortReservations)
+                copy.shortReservations.Add(pair.Key, pair.Value);
+            copy.RefreshViewing();
+            return copy;
+        }
+
+        public void SetSoloPlayhead(PlaybackState displayed)
+        {
+            Playback = displayed.WithViewing(Playback.Viewing);
+        }
+
+        public void RestoreSolo(EpisodePlaylist episodes, PlaybackState roomPlayback, PlaybackState continuingFree)
+        {
+            playlists[HostId] = episodes;
+            if (continuingFree != null)
+                Playback = continuingFree.WithViewing(null);
+            else
+            {
+                var before = Playback;
+                Playback = new PlaybackState(Math.Max(before.Revision, roomPlayback.Revision) + 1,
+                    before.Playing, before.Position, PlaybackState.Now, before.Slot,
+                    Math.Max(before.EpisodeRun, roomPlayback.EpisodeRun) + 1,
+                    Math.Max(before.Timeline, roomPlayback.Timeline) + 1, before.AutoAdvance,
+                    before.LastSlot, before.Rate, before.SkipIntroSeconds, viewing: before.Viewing);
+                if (mode == RoomMode.ShortVideo)
+                    shortVideo = new ShortVideoState(shortVideo.EndBehavior, Playback.EpisodeRun, shortVideo.Work, lastShortLeader);
+            }
+            Playback = WithAvailability(Playback);
+            handledEnd = -1;
+            RefreshViewing();
+        }
+
         public bool Join(Guid id, string name, EpisodePlaylist episodes)
         {
             if (id == HostId || id == Guid.Empty)
@@ -115,10 +167,14 @@ namespace TwinPlay
         {
             members.RemoveAll(member => !member.IsHost && member.Id == id);
             reconnecting.Remove(id);
+            playbackHealth.Remove(id);
             if (id != HostId && playlists.Remove(id))
             {
                 Playback = WithAvailability(Playback, advanceRevision: true);
+                InvalidateCinemaEditor(id);
                 InvalidateShortLeader(id);
+                shortPermissionFloor.Remove(id);
+                shortLeadCounts.Remove(id);
             }
         }
 
@@ -129,7 +185,12 @@ namespace TwinPlay
             {
                 Playback = WithAvailability(Playback, advanceRevision: true);
                 if (waiting)
+                {
+                    playbackHealth.Remove(id);
+                    InvalidateCinemaEditor(id);
                     InvalidateShortLeader(id);
+                    FenceShortPermission(id);
+                }
             }
         }
 
@@ -154,7 +215,11 @@ namespace TwinPlay
                 return false;
             members[index] = new Member(id, members[index].Name, false, allowed);
             if (!allowed)
+            {
+                InvalidateCinemaEditor(id);
                 InvalidateShortLeader(id);
+                FenceShortPermission(id);
+            }
             return true;
         }
 
@@ -168,6 +233,16 @@ namespace TwinPlay
             Playback = WithAvailability(Playback, advanceRevision: true);
             return before == null || before.CanShare != episodes.CanShare ||
                 !before.At(Playback.Slot).Equals(episodes.At(Playback.Slot));
+        }
+
+        public void MoveSoloEpisode(int slot)
+        {
+            var current = Playback;
+            if (members.Count != 1 || mode != RoomMode.Free || slot == current.Slot || slot > playlists[HostId].Length)
+                return;
+            Playback = WithAvailability(new PlaybackState(current.Revision + 1, current.Playing, current.Position,
+                current.Anchor, slot, current.EpisodeRun, current.Timeline, current.AutoAdvance, slot,
+                current.Rate, current.SkipIntroSeconds, viewing: current.Viewing));
         }
 
         public EpisodePlaylist SharedPlaylist(Guid requester, Guid donor)

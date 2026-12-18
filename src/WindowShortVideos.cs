@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using ShortPick = TwinPlay.ShortChannelRotation.Candidate;
 
 namespace TwinPlay
 {
@@ -17,28 +20,46 @@ namespace TwinPlay
         private Canvas shortFeedMount;
         private ShortFlight shortFlight;
         private Guid lastAutomaticShort;
+        private readonly Queue<KeyValuePair<long, bool>> shortInputs = new Queue<KeyValuePair<long, bool>>();
+        private bool shortPumpScheduled;
+        private bool shortNavigationApplied;
+        private Guid shortNavigation;
+        private long shortNavigationSelection;
+        private long shortNavigationRevision;
+        private bool shortNavigationForward;
         private string shortBiliUrl;
         private EpisodeSource shortBiliSource;
-        private StackPanel sourceSettings;
-        private ContextMenu shortEndingMenu;
+        private static readonly Geometry ShortLoopIcon = Geometry.Parse(
+            "M4,8 A4,4 0 0 1 8,4 H16 M13,1 L16,4 13,7 M16,12 A4,4 0 0 1 12,16 H4 M7,13 L4,16 7,19 M9,10 L11,8 V12");
+        private static readonly Geometry ShortAutoAdvanceIcon = Geometry.Parse(
+            "M5,10 L10,5 15,10 M5,6 L10,1 15,6 M10,5 V18");
 
         private sealed class ShortFlight
         {
             public readonly CancellationTokenSource Cancellation = new CancellationTokenSource();
             public readonly long Selection;
+            public readonly long Revision;
             public readonly Guid Automatic;
             public Guid SendToken;
             public ShortPick Pick;
-            public bool Accepted;
+            public ShortSource[] Skipped;
             public bool ReservationRejected;
+            public bool ReceivedApplied;
             public bool WaitingForReservation;
             public TaskCompletionSource<bool> Result;
+            public TaskCompletionSource<bool> SourcesChanged = NewShortSignal();
 
-            public ShortFlight(long selection, Guid automatic)
+            public ShortFlight(long selection, long revision, Guid automatic)
             {
                 Selection = selection;
+                Revision = revision;
                 Automatic = automatic;
             }
+        }
+
+        private static TaskCompletionSource<bool> NewShortSignal()
+        {
+            return new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         private void AttachShortVideos()
@@ -51,17 +72,30 @@ namespace TwinPlay
             };
             mount.Children.Add(shortFeedMount);
             biliFeed = new BilibiliShortFeed(mount);
-            BilibiliLoginWindow.AccountPageClosed += RefreshBilibiliShortFeed;
+            shortRotation = new ShortChannelRotation(ReadShortSource);
+            shortRotation.Updated += ConsiderShortReservation;
+            AttachStartupShortPreload();
             Get<Button>("ShowShortSources").Click += delegate { ShowShortSourceSettings(); };
             Get<Button>("ShortNext").Click += delegate { StartManualShort(); };
-            Get<Button>("ShortEnding").Click += delegate { OpenShortEnding(); };
+            Get<Button>("ShortPrevious").Click += delegate { NavigateShort(false); };
+            Get<Button>("StartShortRoom").Click += delegate { StartManualShort(); };
+            Get<Button>("RetryShortSource").Click += delegate { StartManualShort(); };
+            Get<Button>("ShortEnding").Click += delegate
+            {
+                if (CanSetShortEnding)
+                    ChangeShortEnding(ActiveShort.EndBehavior == ShortEndBehavior.Loop
+                        ? ShortEndBehavior.AutoAdvance : ShortEndBehavior.Loop);
+            };
             Get<RadioButton>("ShortLoop").Checked += delegate { ChangeShortEnding(ShortEndBehavior.Loop); };
             Get<RadioButton>("ShortAutoNext").Checked += delegate { ChangeShortEnding(ShortEndBehavior.AutoAdvance); };
-            player.ShortSwipe += StartManualShort;
+            player.ShortSwipe += NavigateShort;
+            player.SocialNavigationChanged += UpdateShortControls;
             player.ShortForegroundReady += ConsiderShortReservation;
             window.Closed += delegate
             {
-                BilibiliLoginWindow.AccountPageClosed -= RefreshBilibiliShortFeed;
+                shortRotation.Updated -= ConsiderShortReservation;
+                shortRotation.Updated -= ConsiderStartupShortPreload;
+                EndStartupShortPreload();
                 CancelShortFlight();
                 ResetShortReservations();
                 biliFeed.Dispose();
@@ -69,28 +103,15 @@ namespace TwinPlay
             };
         }
 
-        private void RefreshBilibiliShortFeed()
-        {
-            CancelShortForProfileChange();
-            biliFeed.Reset();
-            InvalidateShortMedia(ShortPlatform.Bilibili);
-        }
-
         private void ClearDouyinFeeds()
         {
             foreach (var feed in douyinFeeds.Values)
             {
-                shortFeedMount.Children.Remove(feed.View);
+                if (feed.View != null)
+                    shortFeedMount.Children.Remove(feed.View);
                 feed.Dispose();
             }
             douyinFeeds.Clear();
-        }
-
-        private void RefreshDouyinShortFeeds()
-        {
-            CancelShortForProfileChange();
-            ClearDouyinFeeds();
-            InvalidateShortMedia(ShortPlatform.Douyin);
         }
 
         private void CancelShortForProfileChange()
@@ -98,12 +119,21 @@ namespace TwinPlay
             var flight = shortFlight;
             if (flight != null && flight.SendToken == Guid.Empty && flight.Automatic != Guid.Empty)
                 lastAutomaticShort = Guid.Empty;
+            shortInputs.Clear();
+            shortNavigation = Guid.Empty;
             CancelUnpublishedShort();
         }
 
         private void ChangeShortEnding(ShortEndBehavior behavior)
         {
-            if (!updatingModeChoices && host != null && roomViewing != null && roomViewing.Mode == RoomMode.ShortVideo)
+            if (updatingModeChoices || !CanSetShortEnding)
+                return;
+            if (solo != null)
+            {
+                if (solo.SetShortEndBehavior(behavior))
+                    SetPlaybackState(solo.Playback);
+            }
+            else if (host != null)
                 host.SetShortEndBehavior(behavior);
         }
 
@@ -114,7 +144,18 @@ namespace TwinPlay
 
         private bool CanLeadShort
         {
-            get { return !closing && ActiveShort != null && viewingCanControl && !guestReconnecting && (host != null || guest != null); }
+            get { return !closing && ActiveShort != null && viewingCanControl && !guestReconnecting &&
+                (solo != null || host != null || guest != null); }
+        }
+
+        private bool CanSetShortEnding
+        {
+            get { return CanLeadShort && (solo != null || host != null); }
+        }
+
+        private bool ShortAcceptancePending
+        {
+            get { return shortAcceptedSelection != 0 && ActiveShort != null && ActiveShort.Selection == shortAcceptedSelection; }
         }
 
         private void UpdateShortControls()
@@ -123,26 +164,49 @@ namespace TwinPlay
             bool isShort = active != null;
             Get<Button>("ShowShortSources").Visibility = isShort ? Visibility.Visible : Visibility.Collapsed;
             var next = Get<Button>("ShortNext");
-            next.Visibility = isShort ? Visibility.Visible : Visibility.Collapsed;
-            next.IsEnabled = CanLeadShort && shortFlight == null;
-            player.SetShortNextHint(!CanLeadShort ? "跟随观看，获得控制权后可上划" : "上划或向下滚动看下一条");
-            Get<TextBlock>("ShortNextLabel").Text = shortFlight == null ? "下一条" : "取片中…";
-            AutomationProperties.SetName(next, Get<TextBlock>("ShortNextLabel").Text);
+            var previous = Get<Button>("ShortPrevious");
+            bool canLead = CanLeadShort;
+            bool hasWork = isShort && active.Work != null;
+            bool canStep = canLead && hasWork && !player.IsReadingWorkComments;
+            bool earliest = canLead && AtEarliestShort;
+            bool busy = shortFlight != null || ShortAcceptancePending || shortNavigation != Guid.Empty;
+            next.Visibility = previous.Visibility = canLead && hasWork ? Visibility.Visible : Visibility.Collapsed;
+            next.IsEnabled = canStep;
+            previous.IsEnabled = canStep && (!earliest || busy || shortInputs.Count != 0);
+            player.SetShortNavigationAccess(canLead);
+            AutomationProperties.SetName(previous, earliest ? "上一条，已是最早一条" : "上一条");
+            player.SetShortStepHints(earliest ? "已经是最早的一条" : "上一条（下划或向上滚动）",
+                "下一条（上划或向下滚动）");
+            AutomationProperties.SetName(next, "下一条");
+            RefreshShortSourceNotice();
 
             var ending = Get<Button>("ShortEnding");
-            ending.Visibility = isShort ? Visibility.Visible : Visibility.Collapsed;
-            ending.IsEnabled = isShort && host != null;
-            ending.Content = isShort && active.EndBehavior == ShortEndBehavior.AutoAdvance ? "自动上划" : "单条循环";
-            ending.ToolTip = host == null ? "房主可设置播完后的行为" : "播完以后";
+            bool canSetEnding = CanSetShortEnding;
+            ending.Visibility = canSetEnding ? Visibility.Visible : Visibility.Collapsed;
+            ending.IsEnabled = canSetEnding;
+            bool autoAdvance = isShort && active.EndBehavior == ShortEndBehavior.AutoAdvance;
+            Get<Path>("ShortEndingIcon").Data = autoAdvance ? ShortAutoAdvanceIcon : ShortLoopIcon;
+            string label = autoAdvance ? "自动上划" : "单条循环";
+            string hint = autoAdvance ? "自动上划 · 点击切换为单条循环" : "单条循环 · 点击切换为自动上划";
+            ending.ToolTip = hint;
+            AutomationProperties.SetName(ending, label);
+            AutomationProperties.SetHelpText(ending, hint);
+            Get<StackPanel>("ShortEndingOptions").Visibility = canSetEnding && host != null
+                ? Visibility.Visible : Visibility.Collapsed;
             ToolTipService.SetShowOnDisabled(next, true);
-            ToolTipService.SetShowOnDisabled(ending, true);
-            if (!ending.IsEnabled && shortEndingMenu != null)
-                shortEndingMenu.IsOpen = false;
+            ToolTipService.SetShowOnDisabled(previous, true);
         }
 
         private void ApplyShortViewing(RoomViewingState previous)
         {
             var active = ActiveShort;
+            if (active == null || !CanLeadShort)
+                CancelShortInputs();
+            else if (shortNavigation != Guid.Empty && shortNavigationApplied && active.Selection != shortNavigationSelection)
+            {
+                shortNavigation = Guid.Empty;
+                ScheduleShortInputs();
+            }
             if (shortFlight != null && (active == null || !CanLeadShort || shortFlight.Selection != active.Selection ||
                 shortFlight.Automatic != Guid.Empty && shortFlight.Automatic != active.AutomaticRequestId))
                 CancelUnpublishedShort();
@@ -151,23 +215,30 @@ namespace TwinPlay
                 lastAutomaticShort = Guid.Empty;
                 shortBiliUrl = null;
                 shortBiliSource = null;
+                SetShortSourceNotice(null);
                 player.CloseViewingFlyout(Get<Button>("ShowShortSources"));
                 return;
             }
 
-            var old = previous == null ? null : previous.Short;
-            if (old == null || old.EndStatus != active.EndStatus)
+            var old = previous == null || previous.Mode != RoomMode.ShortVideo ? null : previous.Short;
+            if (old == null || old.Selection != active.Selection || old.LastManualLeaderId != active.LastManualLeaderId ||
+                old.EndStatus != active.EndStatus)
             {
                 switch (active.EndStatus)
                 {
                     case ShortEndStatus.AwaitingWork:
-                        ShowFeedback("正在从上次带刷成员的来源获取下一条。");
+                        SetShortSourceNotice(solo != null ? "正在取下一条。" : "正在等待上次带刷成员取下一条。");
                         break;
                     case ShortEndStatus.LeaderUnavailable:
-                        ShowFeedback("上次带刷成员暂不可用。可由其他有控制权的成员上划。", true);
+                        SetShortSourceNotice("上次带刷成员暂不可用。");
                         break;
                     case ShortEndStatus.FeedUnavailable:
-                        ShowFeedback("上次带刷成员的来源暂时无法取片，可手动上划继续。", true);
+                        if (shortSourceNotice == null)
+                            SetShortSourceNotice(solo != null ? "暂时没有推荐作品，可调整来源。" :
+                                "上次带刷成员没有取到作品。", retry: true);
+                        break;
+                    default:
+                        SetShortSourceNotice(null);
                         break;
                 }
             }
@@ -186,64 +257,205 @@ namespace TwinPlay
             return shortBiliSource;
         }
 
-        private void StartManualShort()
+        private void StartManualShort() { NavigateShort(true); }
+
+        private void NavigateShort(bool forward)
         {
-            if (!CanLeadShort || shortFlight != null)
+            if (player.IsReadingWorkComments)
                 return;
-            if (shortSources.Rotation().Length == 0)
+            if (!CanLeadShort)
+                return;
+            shortInputs.Enqueue(new KeyValuePair<long, bool>(ActiveShort.Selection, forward));
+            if (shortFlight != null && shortFlight.Automatic != Guid.Empty)
+                CancelUnpublishedShort();
+            RoomLog.Write("SHORT_INPUT direction=" + (forward ? "next" : "previous") +
+                " selection=" + ActiveShort.Selection + " queued=" + shortInputs.Count);
+            ScheduleShortInputs();
+        }
+
+        private void ScheduleShortInputs()
+        {
+            if (shortPumpScheduled || shortInputs.Count == 0)
+                return;
+            shortPumpScheduled = true;
+            window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
             {
-                ShowFeedback("先在「我的来源」选择至少一个频道。");
-                ShowShortSourceSettings();
+                shortPumpScheduled = false;
+                if (!CanLeadShort || shortInputs.Count == 0 || shortNavigation != Guid.Empty ||
+                    shortFlight != null || ShortAcceptancePending || AwaitingShortRecent)
+                    return;
+                RunShortInput(shortInputs.Dequeue().Value);
+                UpdateShortControls();
+                ScheduleShortInputs();
+            }));
+        }
+
+        private void CancelShortInputs()
+        {
+            shortInputs.Clear();
+            shortNavigation = Guid.Empty;
+            CancelShortFlight();
+        }
+
+        private void DiscardShortInputsBefore(long selection)
+        {
+            while (shortInputs.Count != 0 && shortInputs.Peek().Key < selection)
+                shortInputs.Dequeue();
+        }
+
+        private void FenceShortInputs(ShortReservations snapshot)
+        {
+            if (!snapshot.HasLookahead)
+                return;
+            var flight = shortFlight;
+            if (flight != null && flight.SendToken != Guid.Empty && flight.SendToken == snapshot.ChangeToken &&
+                snapshot.ChangeActor == ShortSelf)
+                ReceiveShortResult(flight.SendToken, ShortResult.Applied);
+            if (snapshot.ChangeActor == ShortSelf && shortNavigation != Guid.Empty && shortNavigation == snapshot.ChangeToken)
+                ReceiveShortResult(shortNavigation, ShortResult.Applied);
+            if (snapshot.ChangeActor == Guid.Empty || snapshot.ChangeActor == ShortSelf)
+                return;
+            DiscardShortInputsBefore(snapshot.Selection);
+            if (shortNavigation != Guid.Empty && shortNavigationSelection < snapshot.Selection)
+                shortNavigation = Guid.Empty;
+            if (shortFlight != null && shortFlight.Selection < snapshot.Selection)
+                CancelUnpublishedShort();
+        }
+
+        private void RunShortInput(bool forward)
+        {
+            var active = ActiveShort;
+            if (active.Work == null)
+            {
+                if (forward)
+                    StartManualShortFlight();
+                else
+                    SetShortSourceNotice("开始刷后可回看上一条。");
                 return;
             }
-            StartShortFlight(Guid.Empty);
+            if (!forward && AtEarliestShort)
+            {
+                SetShortSourceNotice("已经是最早的一条。");
+                return;
+            }
+            if (solo == null && host == null && !guest.SupportsShortHistory)
+            {
+                if (forward)
+                    StartManualShortFlight();
+                else
+                    SetShortSourceNotice("房主版本暂不支持回看上一条。");
+                return;
+            }
+
+            var token = Guid.NewGuid();
+            shortNavigation = token;
+            shortNavigationSelection = active.Selection;
+            shortNavigationRevision = playback.Revision;
+            shortNavigationForward = forward;
+            shortNavigationApplied = false;
+            SetShortSourceNotice(null);
+            if (solo != null)
+            {
+                var result = solo.MoveShortHistory(id, active.Selection, forward, shortNavigationRevision, token);
+                if (result == ShortResult.Applied)
+                    SetPlaybackState(solo.Playback);
+                ReceiveShortResult(token, result);
+            }
+            else if (host != null)
+                ReceiveShortResult(token, host.MoveShortHistory(active.Selection, forward, shortNavigationRevision, token));
+            else if (guest.MoveShortHistory(token, active.Selection, forward, shortNavigationRevision))
+                ExpireShortNavigation(token);
+            else
+                ReceiveShortResult(token, ShortResult.Stale);
+        }
+
+        private async void ExpireShortNavigation(Guid token)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(8));
+            if (shortNavigation == token)
+            {
+                shortNavigation = Guid.Empty;
+                shortInputs.Clear();
+                UpdateShortControls();
+                SetShortSourceNotice("房间暂未回应，可再次尝试。", retry: shortNavigationForward);
+            }
+        }
+
+        private void CompleteShortNavigation(ShortResult result, bool forward, long selection, long revision)
+        {
+            if (result == ShortResult.Applied)
+            {
+                if (forward)
+                    player.CloseViewingFlyout(Get<Button>("ShowShortSources"));
+                return;
+            }
+            if (ActiveShort == null || ActiveShort.Selection != selection || !CanLeadShort)
+                return;
+            if (result == ShortResult.Unavailable && forward)
+                StartManualShortFlight(revision);
+            else if (result == ShortResult.Unavailable)
+                SetShortSourceNotice("已经是最早的一条。");
+            else
+                SetShortSourceNotice(result == ShortResult.Forbidden ? "当前没有短视频控制权。" : "房间状态已更新，请再试一次。",
+                    retry: forward && result != ShortResult.Forbidden);
+        }
+
+        private void StartManualShortFlight(long? revision = null)
+        {
+            if (!CanLeadShort || shortFlight != null || ShortAcceptancePending)
+                return;
+            if (AvailableShortSources().Length == 0)
+            {
+                SetShortSourceNotice(ShortSourcePrompt());
+                if (sourceSettings == null || !sourceSettings.IsVisible)
+                    ShowShortSourceSettings();
+                return;
+            }
+            StartShortFlight(Guid.Empty, revision);
         }
 
         private void ConsiderAutomaticShort()
         {
-            if (!CanLeadShort || shortFlight != null)
+            if (!CanLeadShort || shortFlight != null || ShortAcceptancePending || shortInputs.Count != 0 ||
+                shortNavigation != Guid.Empty || AwaitingShortRecent)
                 return;
             var active = ActiveShort;
-            var self = host != null ? id : guest.Id;
-            if (active.EndStatus != ShortEndStatus.AwaitingWork || active.LastManualLeaderId != self ||
+            if (active.EndStatus != ShortEndStatus.AwaitingWork || active.LastManualLeaderId != ShortSelf ||
                 active.AutomaticRequestId == Guid.Empty || active.AutomaticRequestId == lastAutomaticShort)
                 return;
             lastAutomaticShort = active.AutomaticRequestId;
             StartShortFlight(lastAutomaticShort);
         }
 
-        private async void StartShortFlight(Guid automatic)
+        private async void StartShortFlight(Guid automatic, long? revision = null)
         {
-            var flight = new ShortFlight(ActiveShort.Selection, automatic);
+            var flight = new ShortFlight(ActiveShort.Selection, revision ?? playback.Revision, automatic);
             shortFlight = flight;
+            SetShortSourceNotice(null);
             UpdateShortControls();
             RoomLog.Write("SHORT_PICK_START selection=" + flight.Selection + " automatic=" + (automatic != Guid.Empty));
             try
             {
-                var pick = ownShortPick;
-                if (pick != null && IsAnnouncedShortPick(pick, flight.Selection))
-                {
-                    flight.Pick = pick;
-                    await SubmitShortFlight(flight, pick.Work, pick.Token);
-                    if (!flight.ReservationRejected || !IsCurrentFlight(flight))
-                        return;
-                    flight.SendToken = Guid.Empty;
-                    WithdrawShortPick();
-                    pick = null;
-                }
-                if (pick == null)
-                    pick = await FindShortPick(true);
+                var pick = await FindShortPick(flight);
                 if (!IsCurrentFlight(flight))
                     return;
-                if (pick != null && pick.Work != null)
+                if (pick != null && IsShortSourceEnabled(pick.Source) && shortRotation.IsUsable(pick, ActiveShort.Work, RecentShortWorks))
                 {
                     flight.Pick = pick;
-                    // A slow recommendation still takes the ordinary room publication path.
-                    await SubmitShortFlight(flight, pick.Work);
+                    RoomLog.Write("SHORT_PICK_READY selection=" + flight.Selection + " source=" + pick.Source +
+                        " skipped=" + string.Join(",", flight.Skipped) + " url=" + pick.Work.Url);
+                    bool reserved = IsAnnouncedShortPick(pick, flight.Selection);
+                    await SubmitShortFlight(flight, pick.Work, reserved ? pick.Token : Guid.Empty);
+                    if (flight.ReservationRejected && IsCurrentFlight(flight) && IsShortSourceEnabled(pick.Source) &&
+                        shortRotation.IsUsable(pick, ActiveShort.Work, RecentShortWorks))
+                        await SubmitShortFlight(flight, pick.Work);
                 }
                 else
                 {
-                    ShowFeedback(pick == null ? "没有可用的短视频来源。" : pick.Message, true);
+                    if (flight.Automatic == Guid.Empty)
+                        shortInputs.Clear();
+                    var ordered = AvailableShortSources();
+                    SetShortSourceNotice(ShortReadNotice(ordered), retry: ordered.Length != 0);
                     if (automatic != Guid.Empty)
                         await SubmitShortFlight(flight, null);
                 }
@@ -255,7 +467,10 @@ namespace TwinPlay
                 {
                     shortFlight = null;
                     UpdateShortControls();
+                    ScheduleShortInputs();
                     ConsiderAutomaticShort();
+                    if (solo != null && player.ShortMemoryPressure && shortFlight == null)
+                        SuspendSoloShortFeeds();
                     ConsiderShortReservation();
                 }
                 flight.Cancellation.Dispose();
@@ -274,19 +489,32 @@ namespace TwinPlay
             flight.SendToken = Guid.NewGuid();
             flight.ReservationRejected = false;
             flight.WaitingForReservation = reservation != Guid.Empty;
+            if (solo != null)
+            {
+                var before = solo.Playback;
+                var result = flight.WaitingForReservation ? solo.UseShortReservation(id, flight.Selection, reservation,
+                    flight.Automatic, flight.Revision, excludeRecent: true, requestToken: flight.SendToken) : work == null ?
+                    solo.FailShortAdvance(id, flight.Selection, flight.Automatic, flight.Revision) :
+                    solo.PublishShortWork(id, flight.Selection, work, flight.Automatic, flight.Revision, excludeRecent: true, token: flight.SendToken);
+                ReceiveShortResult(flight.SendToken, result);
+                if (solo.Playback != before)
+                    SetPlaybackState(solo.Playback);
+                return;
+            }
             if (host != null)
             {
-                var result = flight.WaitingForReservation ? host.UseShortReservation(flight.Selection, reservation, flight.Automatic) :
-                    work == null ? host.FailShortAdvance(flight.Selection, flight.Automatic) :
-                    host.PublishShortWork(flight.Selection, work, flight.Automatic);
+                var result = flight.WaitingForReservation ? host.UseShortReservation(flight.Selection, reservation, flight.Automatic, flight.Revision, flight.SendToken) :
+                    work == null ? host.FailShortAdvance(flight.Selection, flight.Automatic, flight.Revision) :
+                    host.PublishShortWork(flight.Selection, work, flight.Automatic, flight.Revision, flight.SendToken);
                 ReceiveShortResult(flight.SendToken, result);
                 return;
             }
             var session = guest;
-            flight.Result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            bool queued = flight.WaitingForReservation ? session.UseShortReservation(flight.SendToken, flight.Selection, reservation, flight.Automatic) :
-                work == null ? session.FailShortAdvance(flight.SendToken, flight.Selection, flight.Automatic) :
-                session.PublishShortWork(flight.SendToken, flight.Selection, work, flight.Automatic);
+            flight.Result = NewShortSignal();
+            bool queued = flight.WaitingForReservation ?
+                session.UseShortReservation(flight.SendToken, flight.Selection, reservation, flight.Automatic, flight.Revision) :
+                work == null ? session.FailShortAdvance(flight.SendToken, flight.Selection, flight.Automatic, flight.Revision) :
+                session.PublishShortWork(flight.SendToken, flight.Selection, work, flight.Automatic, flight.Revision);
             if (!queued)
             {
                 if (flight.WaitingForReservation)
@@ -294,29 +522,57 @@ namespace TwinPlay
                     flight.ReservationRejected = true;
                     return;
                 }
-                ShowFeedback("当前连接无法提交短视频。", true);
+                if (IsCurrentFlight(flight))
+                    SetShortSourceNotice("当前连接无法提交短视频，恢复连接后可重试。", retry: true);
                 return;
             }
             var timeout = Task.Delay(TimeSpan.FromSeconds(8), flight.Cancellation.Token);
             if (await Task.WhenAny(flight.Result.Task, timeout) == timeout && !timeout.IsCanceled && shortFlight == flight)
-                ShowFeedback("尚未收到上划结果，请核对房间正在播放的作品。", true);
+            {
+                if (IsCurrentFlight(flight) && (flight.Pick == null || !flight.Pick.Invalidated))
+                    SetShortSourceNotice("尚未收到上划结果，请核对房间正在播放的作品。");
+                // The request may still be adopted. Keep its receipt eligible to advance the source cursor.
+                shortInputs.Clear();
+                await Task.WhenAny(flight.Result.Task, Task.Delay(Timeout.Infinite, flight.Cancellation.Token));
+            }
         }
 
         private void ReceiveShortResult(Guid token, ShortResult result)
         {
-            var flight = shortFlight;
-            if (flight == null || flight.SendToken != token)
-                return;
-            if (result == ShortResult.Applied)
+            if (shortNavigation == token)
             {
-                CommitShortPick(flight);
+                shortNavigationApplied = result == ShortResult.Applied;
+                if (!shortNavigationApplied || ActiveShort == null || ActiveShort.Selection != shortNavigationSelection)
+                    shortNavigation = Guid.Empty;
+                if (result == ShortResult.Stale || result == ShortResult.Forbidden)
+                    DiscardShortInputsBefore(shortNavigationSelection + 1);
+                UpdateShortControls();
+                CompleteShortNavigation(result, shortNavigationForward, shortNavigationSelection, shortNavigationRevision);
+                ScheduleShortInputs();
+                ConsiderAutomaticShort();
+                return;
             }
-            else if (result == ShortResult.Unavailable && flight.WaitingForReservation)
-                flight.ReservationRejected = true;
-            else if (result == ShortResult.Stale)
-                ShowFeedback("房间已切换作品，此次上划已失效。");
-            else
-                ShowFeedback(result == ShortResult.Forbidden ? "你当前没有短视频控制权。" : "当前无法上划。", true);
+            var flight = shortFlight;
+            if (flight == null || flight.SendToken != token || flight.Cancellation.IsCancellationRequested)
+                return;
+            if (result == ShortResult.Applied && !flight.ReceivedApplied)
+            {
+                flight.ReceivedApplied = true;
+                CommitShortPick(flight);
+                if (flight.Pick != null && !flight.Pick.Invalidated && ActiveShort != null &&
+                    (ActiveShort.Selection == flight.Selection || ActiveShort.Work != null && ActiveShort.Work.Url == flight.Pick.Work.Url))
+                    player.CloseViewingFlyout(Get<Button>("ShowShortSources"));
+            }
+            else if (result != ShortResult.Applied && IsCurrentFlight(flight) && (flight.Pick == null || !flight.Pick.Invalidated))
+            {
+                if (result == ShortResult.Unavailable && flight.WaitingForReservation)
+                    flight.ReservationRejected = true;
+                else
+                    SetShortSourceNotice(result == ShortResult.Forbidden ? "你当前没有短视频控制权。" :
+                        "当前无法上划，可重试取片。", retry: result != ShortResult.Forbidden);
+            }
+            if (result != ShortResult.Applied && !flight.ReservationRejected && flight.Automatic == Guid.Empty)
+                DiscardShortInputsBefore(flight.Selection + 1);
             if (flight.Result != null)
                 flight.Result.TrySetResult(true);
         }
@@ -334,45 +590,41 @@ namespace TwinPlay
                 CancelShortFlight();
         }
 
-        private sealed class ShortAttempt
-        {
-            public readonly ShortWork Work;
-            public readonly string Message;
-            public ShortAttempt(ShortWork work, string message)
-            {
-                Work = work;
-                Message = message;
-            }
-        }
-
-        private async Task<ShortAttempt> ReadShortSource(ShortSource choice, ShortWork current, CancellationToken cancellation)
+        private async Task<ShortAttempt> ReadShortSource(ShortSource choice, ShortWork current, ShortWork[] recent,
+            bool refresh, CancellationToken cancellation)
         {
             if (choice == ShortSource.BilibiliRecommended)
             {
                 var result = await biliFeed.NextAsync(BilibiliShortFeed.Recommended,
-                    current == null ? null : current.ToBilibiliSource(), cancellation, consume: false);
+                    current == null ? null : current.ToBilibiliSource(), cancellation, consume: false,
+                    recentUrls: recent.Where(previous => previous.Platform != ShortPlatform.Douyin).Select(previous => previous.Url).ToArray(),
+                    refresh: refresh);
+                cancellation.ThrowIfCancellationRequested();
                 RoomLog.Write("SHORT_FEED source=" + choice + " result=" + result.Status);
+                if (result.Status == BilibiliFeedStatus.LoginRequired)
+                    bilibiliAccount.Refresh(true);
                 var source = result.Source;
                 var work = source == null ? null : source.IsBangumi
                     ? ShortWork.Bangumi(source.EpisodeId, Math.Max(1, source.Part)) : ShortWork.Bilibili(source.Bvid, source.Part);
-                return new ShortAttempt(work, result.Message);
+                var miss = result.Status == BilibiliFeedStatus.Empty ? ShortFeedMiss.Empty : result.Status == BilibiliFeedStatus.LoginRequired
+                    ? ShortFeedMiss.LoginRequired : ShortFeedMiss.Unavailable;
+                return ShortSourceAttempt(work, source == null ? null : source.Title, result.CoverUrl, miss);
             }
 
             var channel = ToDouyinChannel(choice);
-            if (!DouyinFeed.SupportsRotation(channel))
-                return new ShortAttempt(null, "该抖音频道暂不能用于同看。");
             DouyinFeed feed;
             if (!douyinFeeds.TryGetValue(channel, out feed))
+                douyinFeeds.Add(channel, feed = new DouyinFeed());
+            if (feed.View == null || feed.View.Parent == null)
             {
-                feed = new DouyinFeed();
-                var view = feed.View;
+                var view = feed.PrepareView();
                 view.Width = 1260;
                 view.Height = 760;
                 shortFeedMount.Children.Add(view);
-                douyinFeeds.Add(channel, feed);
+                refresh = false;
                 if (!await feed.OpenAsync(channel))
                 {
-                    string error = feed.Error;
+                    cancellation.ThrowIfCancellationRequested();
                     DouyinFeed assigned;
                     if (douyinFeeds.TryGetValue(channel, out assigned) && assigned == feed)
                     {
@@ -381,19 +633,45 @@ namespace TwinPlay
                         feed.Dispose();
                     }
                     RoomLog.Write("SHORT_FEED source=" + choice + " result=OpenFailed");
-                    return new ShortAttempt(null, error);
+                    return new ShortAttempt(null);
                 }
             }
+            cancellation.ThrowIfCancellationRequested();
             string currentId = current == null ? null : current.DouyinId;
-            var resultDouyin = await feed.NextAsync(cancellation, consume: false, currentWorkId: currentId);
-            if (resultDouyin.Status == DouyinFeedStatus.Failed && !cancellation.IsCancellationRequested)
-            {
-                RoomLog.Write("SHORT_FEED source=" + choice + " result=Failed retrying=true");
-                if (await feed.OpenAsync(channel))
-                    resultDouyin = await feed.NextAsync(cancellation, consume: false, currentWorkId: currentId);
-            }
+            var recentIds = recent.Where(work => work.Platform == ShortPlatform.Douyin).Select(work => work.DouyinId).ToArray();
+            if (refresh)
+                RoomLog.Write("SHORT_FEED_REFRESH source=" + choice);
+            var resultDouyin = await feed.NextAsync(cancellation, consume: false, currentWorkId: currentId,
+                recentWorkIds: recentIds, refresh: refresh);
+            cancellation.ThrowIfCancellationRequested();
             RoomLog.Write("SHORT_FEED source=" + choice + " result=" + resultDouyin.Status);
-            return new ShortAttempt(resultDouyin.Work == null ? null : ShortWork.Douyin(resultDouyin.Work.Id), resultDouyin.Message);
+            if (resultDouyin.Status == DouyinFeedStatus.LoginRequired && ShortSourcePreferences.RequiredAccount(choice).HasValue &&
+                !cancellation.IsCancellationRequested)
+                douyinAccount.Refresh(true);
+            return ShortSourceAttempt(resultDouyin.Work == null ? null : ShortWork.Douyin(resultDouyin.Work.Id),
+                resultDouyin.Title, resultDouyin.CoverUrl, DouyinFeedMiss(resultDouyin.Status));
+        }
+
+        private static ShortFeedMiss DouyinFeedMiss(DouyinFeedStatus status)
+        {
+            switch (status)
+            {
+                case DouyinFeedStatus.Empty: return ShortFeedMiss.Empty;
+                case DouyinFeedStatus.LoginRequired: return ShortFeedMiss.LoginRequired;
+                case DouyinFeedStatus.RateLimited: return ShortFeedMiss.RateLimited;
+                default: return ShortFeedMiss.Unavailable;
+            }
+        }
+
+        private static ShortAttempt ShortSourceAttempt(ShortWork work, string title, string coverUrl, ShortFeedMiss miss)
+        {
+            if (work != null)
+            {
+                work = work.WithMetadata(title, coverUrl);
+                RoomLog.Write("SHORT_METADATA platform=" + work.Platform + " title=" + (work.Title != null) +
+                    " cover=" + (work.CoverUrl != null) + " url=" + work.Url);
+            }
+            return new ShortAttempt(work, miss);
         }
 
         private static DouyinChannel ToDouyinChannel(ShortSource source)
@@ -407,78 +685,5 @@ namespace TwinPlay
             }
         }
 
-        private void OpenShortEnding()
-        {
-            var state = ActiveShort;
-            if (state == null || host == null)
-                return;
-            var anchor = Get<Button>("ShortEnding");
-            var menu = new ContextMenu
-            {
-                PlacementTarget = anchor, Placement = PlacementMode.Top,
-                Background = window.Background, Foreground = window.Foreground
-            };
-            AutomationProperties.SetName(menu, "播完以后");
-            AddShortEndingOption(menu, "单条循环", ShortEndBehavior.Loop, state.EndBehavior);
-            AddShortEndingOption(menu, "自动上划", ShortEndBehavior.AutoAdvance, state.EndBehavior);
-            menu.Items.Add(new MenuItem
-            {
-                Header = "自动上划沿用最近一次手动带刷者的来源。", IsEnabled = false
-            });
-            shortEndingMenu = menu;
-            menu.Closed += delegate { if (shortEndingMenu == menu) shortEndingMenu = null; };
-            menu.IsOpen = true;
-        }
-
-        private void AddShortEndingOption(ContextMenu menu, string label, ShortEndBehavior choice, ShortEndBehavior current)
-        {
-            var option = new MenuItem { Header = label, IsCheckable = true, IsChecked = choice == current };
-            AutomationProperties.SetAutomationId(option, "ShortEnding" + choice);
-            option.Click += delegate { ChangeShortEnding(choice); };
-            menu.Items.Add(option);
-        }
-
-        private void ShowShortSourceSettings()
-        {
-            if (sourceSettings == null)
-            {
-                sourceSettings = player.CreateViewingFlyout("我的来源", "CloseShortSources");
-                AddShortOption(sourceSettings, ShortSource.DouyinRecommended, "抖音 · 推荐", "需要抖音登录，可在账号管理中操作。");
-                AddShortOption(sourceSettings, ShortSource.DouyinFollowing, "抖音 · 关注", "需要抖音登录，可在账号管理中操作。");
-                AddShortOption(sourceSettings, ShortSource.DouyinFeatured, "抖音 · 精选", null);
-                AddShortOption(sourceSettings, ShortSource.DouyinNearby, "抖音 · 同城", "暂不支持同城同看。");
-                AddShortOption(sourceSettings, ShortSource.BilibiliRecommended, "B 站 · 推荐", "需要 B 站登录，可在账号管理中操作。");
-            }
-            player.ToggleViewingFlyout(sourceSettings, Get<Button>("ShowShortSources"));
-        }
-
-        private void AddShortOption(Panel options, ShortSource source, string label, string hint)
-        {
-            bool supported = source == ShortSource.BilibiliRecommended || DouyinFeed.SupportsRotation(ToDouyinChannel(source));
-            var toggle = new CheckBox
-            {
-                Content = label, IsEnabled = supported, IsChecked = supported && shortSources.Contains(source),
-                Foreground = supported ? window.Foreground : Muted, Padding = new Thickness(6, 4, 0, 4), MinHeight = 30
-            };
-            AutomationProperties.SetAutomationId(toggle, "ShortSource" + source);
-            AutomationProperties.SetHelpText(toggle, hint ?? "");
-            options.Children.Add(toggle);
-            if (hint != null)
-                options.Children.Add(new TextBlock
-                {
-                    Text = hint, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(22, 0, 0, 4)
-                });
-            RoutedEventHandler save = delegate
-            {
-                if (!shortSources.Set(source, toggle.IsChecked == true))
-                    ShowFeedback("来源选择无法保存，当前窗口仍会使用本次选择。", true);
-                CancelShortForProfileChange();
-                WithdrawShortPick();
-                ConsiderShortReservation();
-            };
-            toggle.Checked += save;
-            toggle.Unchecked += save;
-        }
     }
 }

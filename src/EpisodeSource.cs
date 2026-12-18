@@ -47,7 +47,7 @@ namespace TwinPlay
             {
                 if (!IsWeb)
                     return IsLocalPlaceholder ? "本地视频（待补片）" : Path.GetFileName(FilePath);
-                return (IsBangumi ? "B 站番剧 · " : "B 站 · ") + PartLabel + " · " + (Title ?? WebIdentity);
+                return (IsBangumi ? "B 站番剧 · " : "B 站 · ") + PartLabel + " · " + (Title ?? ShowTitle ?? WebIdentity);
             }
         }
 
@@ -108,6 +108,21 @@ namespace TwinPlay
                 ShowTitle = string.IsNullOrWhiteSpace(sample.ShowTitle) ? null : sample.ShowTitle;
             }
             return true;
+        }
+
+        public void ReadCatalogName(BilibiliSample catalog)
+        {
+            if (!IsWeb || catalog == null || catalog.Parts == null ||
+                IsBangumi && SeasonId != 0 && SeasonId != catalog.SeasonId)
+                return;
+            var entry = Array.Find(catalog.Parts, part => IsBangumi ? part.EpisodeId == EpisodeId :
+                part.EpisodeId == 0 && part.Bvid == Bvid && part.Part == Part);
+            if (entry == null || Cid != 0 && entry.Cid != Cid)
+                return;
+            if (string.IsNullOrWhiteSpace(Title))
+                Title = entry.Title;
+            if (string.IsNullOrWhiteSpace(ShowTitle))
+                ShowTitle = catalog.ShowTitle;
         }
 
         public static bool IsBvid(string bvid)

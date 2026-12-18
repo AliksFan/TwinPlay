@@ -1,6 +1,9 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Net;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -29,13 +32,19 @@ namespace TwinPlay
         private bool selecting;
         private bool rejectedPart;
         private bool catalogRequested;
+        private readonly int targetSlot;
+        private readonly bool allowAppendAll;
+        private readonly HashSet<string> existingSources;
+        private CancellationTokenSource resolving;
+        private const string LinkHelp = "请在 B 站用「分享 → 复制链接」，粘贴包含单个投稿、番剧或 b23.tv 短链接的内容。";
 
-        private BilibiliDialog(Window owner, EpisodeSource existing, bool replaceOnly)
+        private BilibiliDialog(Window owner, EpisodeSource existing, int slot, EpisodeSource[] existingSources, bool allowAppendAll)
         {
             using (var xaml = Assembly.GetExecutingAssembly().GetManifestResourceStream("TwinPlay.BilibiliDialog.xaml"))
                 window = (Window)XamlReader.Load(xaml);
             window.Owner = owner;
             window.Resources.MergedDictionaries.Add(owner.Resources);
+            CinemaControls.Apply(window);
             window.SourceInitialized += delegate
             {
                 WindowController.UseDarkTitleBar(new WindowInteropHelper(window).Handle);
@@ -46,22 +55,20 @@ namespace TwinPlay
             url = Get<TextBox>("VideoUrl");
             parts = Get<ComboBox>("BiliParts");
             feedback = Get<TextBlock>("BiliFeedback");
-            if (replaceOnly)
-                addAll.Visibility = Visibility.Collapsed;
-            parts.DisplayMemberPath = "Label";
+            targetSlot = slot;
+            this.allowAppendAll = allowAppendAll;
+            this.existingSources = new HashSet<string>(existingSources.Where(item => item != null && item.IsWeb)
+                .Select(item => item.Url), StringComparer.Ordinal);
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(210) };
             timer.Tick += Sample;
-            Get<Button>("LoadBilibili").Click += delegate
-            {
-                EpisodeSource source;
-                if (!EpisodeSource.TryBilibili(url.Text, out source))
-                    feedback.Text = "请输入 B 站的 HTTPS 投稿 BV、番剧 ep 或季度 ss 链接。";
-                else
-                    Open(source, false);
-            };
+            Get<Button>("LoadBilibili").Click += delegate { LoadLink(); };
             url.TextChanged += delegate
             {
-                if (!selecting && requested != null && !requested.MatchesUrl(url.Text))
+                if (selecting)
+                    return;
+                CancelResolution();
+                feedback.Text = "";
+                if (requested != null && !requested.MatchesUrl(url.Text))
                 {
                     int closing = generation + 1;
                     CloseBrowser();
@@ -70,7 +77,6 @@ namespace TwinPlay
                     entries = null;
                     parts.ItemsSource = null;
                     UpdateActions(false);
-                    feedback.Text = "";
                 }
             };
             parts.SelectionChanged += delegate
@@ -85,7 +91,7 @@ namespace TwinPlay
                     Finish(new[] { CurrentEntry });
             };
             addAll.Click += delegate { if (addAll.IsEnabled) Finish(entries, all: true); };
-            window.Closed += delegate { timer.Stop(); CloseBrowser(); };
+            window.Closed += delegate { CancelResolution(); timer.Stop(); CloseBrowser(); };
             window.Loaded += delegate
             {
                 if (existing != null && existing.IsWeb)
@@ -109,9 +115,9 @@ namespace TwinPlay
 
         private Import result;
 
-        public static Import Show(Window owner, EpisodeSource existing, bool replaceOnly)
+        public static Import Show(Window owner, EpisodeSource existing, int slot, EpisodeSource[] existingSources, bool allowAppendAll)
         {
-            var dialog = new BilibiliDialog(owner, existing, replaceOnly);
+            var dialog = new BilibiliDialog(owner, existing, slot, existingSources, allowAppendAll);
             dialog.window.ShowDialog();
             return dialog.result;
         }
@@ -119,7 +125,64 @@ namespace TwinPlay
         private T Get<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
         private EpisodeSource CurrentEntry { get { return requested != null && requested.IsBangumi ? parts.SelectedItem as EpisodeSource : ready; } }
 
-        private async void Open(EpisodeSource source, bool preserveParts)
+        private void CancelResolution()
+        {
+            var previous = resolving;
+            resolving = null;
+            if (previous != null)
+            {
+                previous.Cancel();
+                feedback.Text = "";
+            }
+        }
+
+        private async void LoadLink()
+        {
+            CancelResolution();
+            Uri uri;
+            var issue = BilibiliShareLink.Inspect(url.Text, out uri);
+            if (issue != BilibiliShareLink.LinkIssue.None)
+            {
+                CloseBrowser();
+                if (issue == BilibiliShareLink.LinkIssue.InvalidPart)
+                    feedback.Text = "P 参数无效。请输入 1–" + EpisodePlaylist.MaxSlots + " 之间的整数。";
+                else if (issue == BilibiliShareLink.LinkIssue.UnsupportedDomain)
+                    feedback.Text = "链接域名不受支持。请输入 B 站投稿、番剧或 b23.tv 短链接。";
+                else
+                    feedback.Text = LinkHelp;
+                return;
+            }
+            EpisodeSource source;
+            if (BilibiliShareLink.TryEpisode(uri, out source))
+            {
+                OpenLink(source);
+                return;
+            }
+            CloseBrowser();
+            feedback.Text = "正在展开 B 站短链接…";
+            using (var attempt = new CancellationTokenSource())
+            {
+                resolving = attempt;
+                try { source = await BilibiliShareLink.ResolveAsync(uri, attempt.Token); }
+                catch (WebException) { source = null; }
+                catch (OperationCanceledException) { source = null; }
+                if (resolving != attempt)
+                    return;
+                resolving = null;
+            }
+            if (source == null)
+                feedback.Text = "短链接未能打开。请在 B 站打开作品，复制地址栏中的完整投稿或番剧链接。";
+            else
+                OpenLink(source);
+        }
+
+        private void OpenLink(EpisodeSource source)
+        {
+            ViewerFocus.ReturnToSurface(url);
+            Open(source, false, preserveLinkText: true);
+        }
+
+        private async void Open(EpisodeSource source, bool preserveParts, bool preserveLinkText = false)
         {
             var revision = generation + 1;
             CloseBrowser();
@@ -133,7 +196,8 @@ namespace TwinPlay
                 catalogRequested = false;
                 parts.ItemsSource = null;
             }
-            url.Text = source.Url;
+            if (!preserveLinkText)
+                url.Text = source.Url;
             selecting = false;
             var opened = new BilibiliBrowser();
             browser = opened;
@@ -141,8 +205,6 @@ namespace TwinPlay
             opening = PlaybackState.Now;
             rejectedPart = false;
             feedback.Text = "正在打开 " + source.PartLabel + "…";
-            addCurrent.Content = source.IsBangumi ? "加入当前集" : "加入当前 P";
-            addAll.Content = source.IsBangumi ? "加入全部正片" : "加入全部 P";
             UpdateActions(false);
             timer.Start();
             if (browser == opened)
@@ -154,6 +216,8 @@ namespace TwinPlay
             var current = browser;
             var source = requested;
             if (current == null || source == null || sampling == current)
+                return;
+            if (ReportMissingPostPart(source))
                 return;
             if (current.Error != null)
             {
@@ -169,7 +233,7 @@ namespace TwinPlay
             if (current != browser || source != requested)
                 return;
             bool catalogAdded = SetEntries(source, sample);
-            if (current != browser || source != requested)
+            if (current != browser || source != requested || ReportMissingPostPart(source))
                 return;
             if (catalogAdded && source.IsBangumi && source.EpisodeId == 0 && sample.EpisodeId == 0)
             {
@@ -201,19 +265,31 @@ namespace TwinPlay
                 feedback.Text = "未能读取官方正片分集，请重新打开链接。";
             else if (source.IsBangumi && entries != null && CurrentEntry == null)
                 feedback.Text = "该链接指向的集不在正片分集中，可从下拉框选集。";
-            else if (source.IsBangumi && rejectedPart && entries != null && addAll.Visibility == Visibility.Visible)
+            else if (source.IsBangumi && rejectedPart && entries != null && allowAppendAll)
                 feedback.Text = "当前集无法预览，可加入官方正片分集。";
             else if (rejectedPart)
                 feedback.Text = source.IsBangumi ? "页面没有打开指定的番剧，请检查链接。" :
-                    "页面没有打开请求的 P，请检查分 P 序号。";
+                    "该视频未打开 P" + source.Part + "。请核对分 P 序号或修改链接。";
             else if (access != null)
-                feedback.Text = access;
+                feedback.Text = sample.Access == "trial"
+                    ? "B 站当前仅提供试看。请关闭此窗口，在右上角账号管理检查登录状态，并确认会员权益。"
+                    : access;
             else
-                feedback.Text = PlaybackState.Now - opening > 20 ? "视频还未就绪。可在主窗口的账号管理检查登录状态，再重新打开链接。" :
+                feedback.Text = PlaybackState.Now - opening > 20 ? "视频还未就绪，可重新打开链接。" :
                     "正在打开 " + (CurrentEntry ?? source).PartLabel + "…";
             bool verifiedRestricted = source.IsBangumi && access != null && CurrentEntry != null &&
                 sample.EpisodeId == CurrentEntry.EpisodeId;
             UpdateActions(!rejectedPart && (ready != null || verifiedRestricted));
+        }
+
+        private bool ReportMissingPostPart(EpisodeSource source)
+        {
+            if (source.IsBangumi || entries == null || parts.SelectedIndex >= 0)
+                return false;
+            ready = null;
+            feedback.Text = "该视频没有 P" + source.Part + "。目录共 " + entries.Length + " P，可从下方选取。";
+            UpdateActions(false);
+            return true;
         }
 
         private bool SetEntries(EpisodeSource source, BilibiliSample sample)
@@ -244,7 +320,7 @@ namespace TwinPlay
 
         private async void TryLoadOfficialCatalog(BilibiliBrowser current, EpisodeSource source)
         {
-            if (!source.IsBangumi || entries != null || catalogRequested || addAll.Visibility != Visibility.Visible)
+            if (!source.IsBangumi || entries != null || catalogRequested || !allowAppendAll)
                 return;
             catalogRequested = true;
             var sample = await BilibiliSeasonCatalog.LoadAsync(source);
@@ -261,9 +337,34 @@ namespace TwinPlay
         private void UpdateActions(bool canAddCurrent)
         {
             bool selectingPart = browser != null && entries != null;
-            parts.IsEnabled = selectingPart && entries.Length > 1;
+            parts.IsEnabled = selectingPart && (entries.Length > 1 || parts.SelectedIndex < 0);
+            Get<DockPanel>("BiliPartsRow").Visibility = parts.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
             addCurrent.IsEnabled = selectingPart && canAddCurrent;
-            addAll.IsEnabled = selectingPart && (canAddCurrent || requested.IsBangumi);
+            addAll.IsEnabled = allowAppendAll && selectingPart && (canAddCurrent || requested.IsBangumi);
+            addCurrent.Visibility = addCurrent.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            addAll.Visibility = addAll.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            if (targetSlot > 0)
+                addCurrent.Content = "补到第 " + targetSlot + " 格";
+            else
+                addCurrent.Content = requested != null && requested.IsBangumi ? "追加当前集" : "追加当前 P";
+            addAll.Content = selectingPart ? requested.IsBangumi ? "追加全部 " + entries.Length + " 集正片" :
+                "追加全部 " + entries.Length + " P" : "追加全部";
+            int duplicates = selectingPart && addAll.Visibility == Visibility.Visible ? entries.Count(IsDuplicate) : 0;
+            addCurrent.ToolTip = targetSlot == 0 ? AddHint(CurrentEntry != null && IsDuplicate(CurrentEntry) ? 1 : 0) : addCurrent.Content;
+            addAll.ToolTip = AddHint(duplicates);
+            var repeatNotice = Get<TextBlock>("BiliDuplicateNotice");
+            repeatNotice.Text = duplicates == 0 ? "" : "已有 " + duplicates + " 条相同来源，仍可追加";
+            repeatNotice.Visibility = duplicates == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private bool IsDuplicate(EpisodeSource addition)
+        {
+            return existingSources.Contains(addition.Url);
+        }
+
+        private static string AddHint(int duplicates)
+        {
+            return duplicates == 0 ? "追加到分集表末尾" : "已有 " + duplicates + " 条相同来源，仍可追加";
         }
 
         private void Finish(EpisodeSource[] sources, bool all = false)

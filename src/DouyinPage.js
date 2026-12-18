@@ -56,6 +56,13 @@ function douyinPage(request, panel) {
         const text = document.body?.innerText || '';
         const result = { Matches: false, LoginRequired: false, CityRequired: false, Unavailable: false };
         const login = text.includes('扫码登录') && (text.includes('登录后') || text.includes('验证码'));
+        const recent = new Set(request.recent || []);
+        const metadata = (root, video) => {
+            const caption = root.querySelector('[data-e2e="video-desc"], [data-e2e="video-title"], [data-e2e="discover-video-title"]');
+            const cardImage = root.querySelector('.jingxuanVideoCard picture img, .jingxuanVideoCard img');
+            result.Title = (caption?.textContent || cardImage?.getAttribute('alt') || '').trim().slice(0, 160) || null;
+            result.CoverUrl = video?.poster || cardImage?.currentSrc || cardImage?.src || null;
+        };
         if (request.channel !== 'Featured') {
             const query = new URL(location.href).searchParams;
             const loginButton = [...document.querySelectorAll('button')]
@@ -88,10 +95,13 @@ function douyinPage(request, panel) {
             if (!/^[1-9][0-9]{14,21}$/.test(id) || !slide.classList.contains(`video_${id}`)) return result;
             result.ActiveId = id;
             const media = slide.querySelector('xg-video-container video');
-            if (!request.exclude.includes(id) && media?.videoWidth > 0 && media.videoHeight > 0 &&
-                Number.isFinite(media.duration) && media.duration > 0) {
-                result.WorkId = id;
-                return result;
+            if (media?.videoWidth > 0 && media.videoHeight > 0 && Number.isFinite(media.duration) && media.duration > 0) {
+                if (recent.has(id)) result.Repeated = true;
+                else if (!request.exclude.includes(id)) {
+                    result.WorkId = id;
+                    metadata(slide, media);
+                    return result;
+                }
             }
             const box = slide.getBoundingClientRect();
             const x = Math.round((box.left + box.right) / 2);
@@ -118,13 +128,17 @@ function douyinPage(request, panel) {
         const cards = [...list.querySelectorAll('.discover-video-card-item[data-aweme-id]')];
         for (const card of cards) {
             const id = card.getAttribute('data-aweme-id');
-            if (excluded.has(id) || !/^[1-9][0-9]{14,21}$/.test(id) || !visible(card)) continue;
+            if (!/^[1-9][0-9]{14,21}$/.test(id) || !visible(card) || excluded.has(id) && !recent.has(id)) continue;
             const href = card.querySelector('.jingxuanVideoCard[href]')?.getAttribute('href');
             if (!href) continue;
             const url = new URL(href, site);
             if (url.origin === site && url.pathname === `/video/${id}`) {
-                result.WorkId = id;
-                return result;
+                if (recent.has(id)) result.Repeated = true;
+                else {
+                    result.WorkId = id;
+                    metadata(card, card.querySelector("video"));
+                    return result;
+                }
             }
         }
         if (cards.length) cards[cards.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
@@ -138,7 +152,9 @@ function douyinPage(request, panel) {
     const container = modal ? document.querySelector(official('modal-video-container')) : null;
     const active = container?.querySelector(`${official('feed-active-video')}[data-e2e-vid="${request.id}"].video_${request.id}`);
     const detail = document.querySelector(official('video-detail'));
-    const player = modal ? active : detail?.querySelector(`${official('player-container')}.video_${request.id}`);
+    const detailPlayer = detail?.querySelector(`${official('player-container')}.video_${request.id}`);
+    const detailId = detailPlayer?.getAttribute('data-e2e-vid');
+    const player = modal ? active : (!detailId || detailId === request.id ? detailPlayer : null);
     if (request.action === 'workSocial' && panel) {
         if (!player) return null;
         const root = modal ? player : detail;
@@ -166,13 +182,61 @@ function douyinPage(request, panel) {
         const picker = pickerScope?.querySelector(pickerSelector) ||
             pickerScope?.parentElement?.querySelector(pickerSelector);
         const signedIn = !!picker || !!document.querySelector('#douyin-header [data-e2e="live-avatar"] img[src]');
+        const comment = find('feed-comment-icon') || detailActions?.[1];
+        const share = detailActions?.[3] || find('video-player-share');
+        const toolbarCount = target => {
+            const exact = target?.querySelector('[data-e2e$="-count"]');
+            return panel.count(exact?.textContent ?? target?.textContent);
+        };
+        const profile = root.querySelector(official('user-info'));
+        const author = profile?.querySelector('a[href^="/user/"],a[href^="https://www.douyin.com/user/"]');
+        const follow = find('feed-follow-icon') || [...(profile?.querySelectorAll('button,[role="button"]') || [])]
+            .find(button => /^(?:[+＋]\s*)?(关注|已关注|互相关注|取消关注)$/.test((button.getAttribute('aria-label') || button.innerText || '').trim()));
+        const authorId = author?.pathname.match(/^\/user\/([A-Za-z0-9_-]+)\/?$/)?.[1] || null;
+        const followLabel = (follow?.getAttribute('aria-label') || follow?.innerText || '').trim();
         const result = {
+            AuthorId: authorId,
+            AuthorName: author?.textContent.trim().replace(/^@/, '') || null,
+            AuthorAvatar: profile?.querySelector('img')?.currentSrc || null,
+            Following: authorId ? (/^(已关注|互相关注|取消关注)$/.test(followLabel) ? true :
+                /^(?:[+＋]\s*)?关注$/.test(followLabel) ? false : null) : null,
+            Likes: toolbarCount(like),
+            Comments: toolbarCount(comment),
+            Favorites: toolbarCount(favorite),
+            Shares: toolbarCount(share),
             Liked: marker(like, 'video-player-is-digged', 'video-player-no-digged') ??
                 (like && like === detailActions?.[0] ? like.classList.contains('YY2jg5f8') : null),
             Favorited: marker(favorite, 'video-player-is-collected', 'video-player-no-collect') ??
                 (favorite && favorite === detailActions?.[2] ? favorite.classList.contains('YY2jg5f8') : null)
         };
         if (request.social === 'read') return result;
+        if (request.social === 'follow' || request.social === 'unfollow') {
+            if (!signedIn) return { ...result, Outcome: 'signed-out' };
+            const desired = request.social === 'follow';
+            if (!follow || !guard() || !authorId || authorId !== request.context?.ExpectedAuthor || result.Following !== !desired)
+                return { ...result, Outcome: 'unavailable' };
+            follow.click();
+            return { ...result, Outcome: 'requested' };
+        }
+        if (request.social === 'danmaku') {
+            const toggle = [...player.querySelectorAll('button,[role="switch"],[role="button"]')].find(item =>
+                /^(关闭|隐藏|开启|打开|显示)弹幕$/.test((item.getAttribute('aria-label') || item.textContent.trim())));
+            if (!toggle) return { ...result, Outcome: 'unavailable' };
+            let view = panel.node;
+            if (!view) {
+                view = document.createElement('div');
+                const button = document.createElement('button');
+                button.className = 'tp-social-local-button';
+                button.addEventListener('click', () => { if (guard() && toggle.isConnected) toggle.click(); });
+                view.append(button);
+                document.body.append(view);
+                panel.restore = () => view.remove();
+            }
+            const label = toggle.getAttribute('aria-label') || toggle.textContent.trim();
+            view.firstElementChild.textContent = /^(关闭|隐藏)/.test(label) ? '显示弹幕：开' : '显示弹幕：关';
+            result.Shown = panel.show(view, request.right, guard, [], null, request.width);
+            return result;
+        }
         if (request.social === 'like') {
             if (!guard()) return { Outcome: 'mismatch' };
             if (!signedIn) return { ...result, Outcome: 'signed-out' };
@@ -193,9 +257,11 @@ function douyinPage(request, panel) {
             }
             target ||= (modal ? container : detail).querySelector(official('comment-list'));
             if (target) {
-                const headings = [...target.querySelectorAll('[role="tablist"],[data-e2e="comment-title"]')];
-                result.Shown = panel.show(target, request.right, guard, headings, target.querySelector(official('comment-item')));
+                const headings = [...target.querySelectorAll('[data-e2e="comment-title"]')];
+                result.Shown = panel.show(target, request.right, guard, headings, target.querySelector(official('comment-item')), request.width);
                 result.CommentCount = target.querySelectorAll(official('comment-item')).length;
+                if (result.Shown) panel.layoutComments('douyin', !signedIn);
+                if (result.Shown && signedIn) panel.bindDrafts(request.context, 'douyin', request.id);
             }
             return result;
         }
@@ -223,7 +289,7 @@ function douyinPage(request, panel) {
             return panel.node === picker ? { ...result, Outcome: 'closed' } : result;
         }
         const heading = [...picker.querySelectorAll('span')].find(item => item.textContent.trim() === '选择收藏夹');
-        result.Shown = panel.show(picker, request.right, guard, [heading], picker.querySelector('[type="checkbox"]')?.closest('label'));
+        result.Shown = panel.show(picker, request.right, guard, [heading], picker.querySelector('[type="checkbox"]')?.closest('label'), request.width);
         return result;
     }
     if (interactions) {
@@ -295,8 +361,47 @@ function douyinPage(request, panel) {
         };
     }
 
-    if (request.action !== 'step') return null;
-    const media = player?.querySelector('xg-video-container video');
+    if (request.action !== 'step' && request.action !== 'holdFrame' && request.action !== 'shortArtwork') return null;
+    const alternatives = player?.querySelectorAll('video');
+    const media = player?.querySelector('xg-video-container video') ||
+        (alternatives?.length === 1 ? alternatives[0] : null);
+    if (request.action === 'shortArtwork') {
+        if (!media) return null;
+        const caption = player.querySelector('[data-e2e="video-desc"], [data-e2e="video-title"]');
+        const meta = name => modal ? null : document.querySelector('meta[property="' + name + '"]')?.content;
+        const artwork = {
+            Title: (caption?.textContent || meta('og:title') || (modal ? '' : document.title) || '').trim().slice(0, 160),
+            CoverAddress: (media.poster || meta('og:image') || '').slice(0, 1800)
+        };
+        if (request.posterOnly || media.seeking || media.readyState < 2 || !media.videoWidth || !media.videoHeight || media.mediaKeys ||
+            media.getVideoPlaybackQuality().totalVideoFrames <= 0)
+            return artwork;
+        try {
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1, request.maxDimension / Math.max(media.videoWidth, media.videoHeight));
+            canvas.width = Math.max(1, Math.round(media.videoWidth * scale));
+            canvas.height = Math.max(1, Math.round(media.videoHeight * scale));
+            canvas.getContext('2d').drawImage(media, 0, 0, canvas.width, canvas.height);
+            const prefix = 'data:image/jpeg;base64,';
+            const jpeg = canvas.toDataURL('image/jpeg', .68);
+            if (jpeg.startsWith(prefix) && jpeg.length - prefix.length <= request.maxBase64)
+                artwork.Jpeg = jpeg.slice(prefix.length);
+        } catch (error) {
+            // Cross-origin video may permit playback while restricting pixel reads.
+            if (error.name !== 'SecurityError') throw error;
+        }
+        return artwork;
+    }
+    if (!player && request.action === 'step') {
+        const candidates = modal ? container?.querySelectorAll(official('feed-active-video')) :
+            detail?.querySelectorAll(official('player-container'));
+        const wrong = [...(candidates || [])].some(node => {
+            const id = node.getAttribute('data-e2e-vid') ||
+                [...node.classList].map(name => /^video_([1-9][0-9]{14,21})$/.exec(name)?.[1]).find(Boolean);
+            return id && id !== request.id;
+        });
+        return { WorkId: request.id, Mismatch: wrong, OpeningStage: wrong ? 'wrong-work' : 'work-container' };
+    }
     const stateKey = Symbol.for('TwinPlay.DouyinPlayback');
     let state = window[stateKey];
     if (!state) {
@@ -306,12 +411,11 @@ function douyinPage(request, panel) {
             body :not([data-twinplay-social-panel],[data-twinplay-social-panel] *){visibility:hidden!important}
             video[data-twinplay-douyin]{visibility:visible!important;position:fixed!important;inset:0!important;
             width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;
-            object-fit:cover!important;object-position:center!important;transform:none!important;z-index:2147483647!important;background:#08090a!important}
-            video[data-twinplay-douyin][data-twinplay-portrait]{object-fit:contain!important}`;
-        document.documentElement.appendChild(style);
+            object-fit:contain!important;object-position:center!important;transform:none!important;z-index:2147483647!important;background:#08090a!important}`;
+        state.layout = style;
         document.addEventListener('play', event => {
-            if (!(event.target instanceof HTMLMediaElement)) return;
-            if (event.target !== state.media || !matchesWork(state.id) || !state.playing || state.ended) {
+            if (!(event.target instanceof HTMLMediaElement) || !state.held && !style.isConnected) return;
+            if (state.held || event.target !== state.media || !matchesWork(state.id) || !state.playing || state.ended) {
                 event.target.muted = true;
                 event.target.pause();
             }
@@ -326,30 +430,62 @@ function douyinPage(request, panel) {
 
     if (media !== state.media) {
         state.media?.removeAttribute('data-twinplay-douyin');
-        state.media?.removeAttribute('data-twinplay-portrait');
         state.media?.pause();
         state.media = media;
         state.serial = null;
         state.ended = false;
         state.frameWatch = null;
         state.prepared = false;
+        state.pendingPlay = null;
+        state.lastSeek = -Infinity;
         media?.setAttribute('data-twinplay-douyin', '');
     }
     state.id = request.id;
-    state.playing = request.play;
-    for (const other of document.querySelectorAll('video,audio')) {
-        if (other === media) continue;
-        other.muted = true;
-        if (!other.paused) other.pause();
+    state.playing = !!request.play;
+    if (request.action === 'holdFrame') {
+        state.held = !!request.park;
+        state.serial = null;
+        state.frameWatch = null;
+        state.pendingPlay = null;
+        const paused = state.held ? document.querySelectorAll('video,audio') : media ? [media] : [];
+        for (const element of paused) {
+            element.muted = true;
+            element.pause();
+        }
+        if (media && request.replayHistory && (media.currentTime > 0.04 || media.ended)) media.currentTime = 0;
+        return {};
     }
-    if (!media || media.readyState === 0 || !Number.isFinite(media.duration) || media.duration <= 0) return {};
+    state.held = false;
+    if (!media) return { WorkId: request.id, OpeningStage: 'video-element' };
+    if (media.readyState === 0 || !Number.isFinite(media.duration) || media.duration <= 0)
+        return { WorkId: request.id, OpeningStage: 'video-metadata' };
 
-    media.toggleAttribute('data-twinplay-portrait', media.videoHeight > media.videoWidth);
     const quality = media.getVideoPlaybackQuality();
     const frames = Math.max(media.webkitDecodedFrameCount || 0, quality.totalVideoFrames - quality.droppedVideoFrames);
+    // Leave the official page's layout alone while its player boots offscreen.
+    // The matching media has decoded by the time the cinema layout is shown.
+    if (frames && !state.layout.isConnected) document.documentElement.appendChild(state.layout);
+    if (state.layout.isConnected) {
+        for (const other of document.querySelectorAll('video,audio')) {
+            if (other === media) continue;
+            other.muted = true;
+            if (!other.paused) other.pause();
+        }
+    }
+    function bufferedAhead(media) {
+        const position = media.currentTime;
+        const ranges = media.buffered;
+        for (let index = 0; index < ranges.length; index++) {
+            if (ranges.start(index) <= position + 0.05 && ranges.end(index) > position)
+                return ranges.end(index) - position;
+        }
+        return 0;
+    }
+
     if (request.warm) {
         media.muted = true;
         media.loop = false;
+        media.preload = 'auto';
         state.playing = !frames;
         if (!frames && media.paused) media.play().catch(() => {});
         if (frames) {
@@ -360,36 +496,88 @@ function douyinPage(request, panel) {
             media.videoWidth > 0 && media.videoHeight > 0 && media.currentTime <= 0.12;
         return {
             WorkId: request.id, Width: media.videoWidth, Height: media.videoHeight, Frames: frames,
-            Ready: state.prepared
+            Ready: state.prepared, Duration: media.duration, BufferedSeconds: bufferedAhead(media)
         };
     }
 
-    if (request.measurePresentation && !state.frameWatch) {
-        const watch = state.frameWatch = { presented: 0 };
-        media.requestVideoFrameCallback?.((_, metadata) => { watch.presented = metadata.presentedFrames; });
+    function watchShortFrame() {
+        const watch = state.frameWatch = {
+            presented: 0, startedAtPosition: media.currentTime, retryAt: performance.now() + 350
+        };
+        media.requestVideoFrameCallback?.((_, metadata) => {
+            if (state.frameWatch === watch && !watch.returnToTarget) {
+                watch.presented = 1;
+                watch.position = metadata.mediaTime;
+            }
+        });
+        return watch;
     }
-
     media.loop = false;
     media.muted = request.muted;
     media.volume = request.volume;
     media.playbackRate = request.rate;
-    const position = Math.max(0, Math.min(request.position, media.duration));
     const changed = state.serial !== request.serial;
     const wasPrepared = state.prepared;
     state.prepared = false;
     state.serial = request.serial;
-    if (changed) state.ended = false;
-    state.ended ||= media.ended && !changed;
-    const tolerance = request.play ? 0.75 : 0.08;
-    if (!state.ended && !media.seeking && (changed && !wasPrepared || Math.abs(media.currentTime - position) > tolerance))
-        media.currentTime = position;
-    if (request.play && !state.ended && !media.ended && media.paused) media.play().catch(() => {});
+    if (changed) {
+        state.ended = false;
+        state.lastSeek = -Infinity;
+        if (request.firstShortFrame) state.frameWatch = null;
+    }
+    if (!request.measurePresentation && request.firstShortFrame) state.frameWatch = null;
+    state.ended ||= media.ended && !changed && !request.firstShortFrame;
+    const end = request.firstShortFrame ? media.duration - Math.min(.12, media.duration / 8) : media.duration;
+    const position = Math.max(0, Math.min(request.position, end));
+    const tolerance = request.play ? .75 : .08;
+    const now = performance.now();
+    const first = state.lastSeek === -Infinity;
+    const openAtBufferedFrame = request.firstShortFrame && request.play && !request.replayHistory && !request.alignOpening;
+    if (request.firstShortFrame && state.frameWatch?.presented &&
+        Math.abs(state.frameWatch.position - position) > (request.play ? tolerance : .12))
+        state.frameWatch = null;
+    const watchPresented = request.measurePresentation && !state.frameWatch;
+    if (watchPresented) watchShortFrame();
+    const watch = state.frameWatch;
+    const stalledPlayingFrame = watch && request.play && request.alignOpening && media.readyState >= 3 &&
+        Math.abs(media.currentTime - watch.startedAtPosition) < .06 && bufferedAhead(media) >= .25;
+    const refreshFrame = watch && request.firstShortFrame && request.measurePresentation &&
+        (!request.play || stalledPlayingFrame) && !watch.presented && !watch.refreshed &&
+        now >= watch.retryAt && media.readyState >= 2;
+    // A prepared player can report playing while its clock stays on the parked frame.
+    // Request a new frame at the target on this page and keep the intermediate seek covered.
+    if (!state.ended && !media.seeking && (watch?.returnToTarget || refreshFrame || watchPresented && !request.play ||
+        !openAtBufferedFrame && (first || (!request.firstShortFrame || request.alignOpening) && now - state.lastSeek >= 900) &&
+            Math.abs(media.currentTime - position) > (first && !wasPrepared ? .08 : tolerance))) {
+        let seek = position;
+        if (watch?.returnToTarget) {
+            watchShortFrame().refreshed = true;
+        } else if (refreshFrame) {
+            if (request.play && !media.paused) media.pause();
+            watch.returnToTarget = true;
+            seek = position < media.duration / 2 ? Math.min(media.duration - 0.01, position + 0.18) : Math.max(0, position - 0.18);
+        }
+        media.currentTime = seek;
+        state.lastSeek = now;
+    } else if (first && !media.seeking) {
+        state.lastSeek = now;
+    }
+    if (request.play && !state.ended && !media.ended && media.paused && !state.pendingPlay &&
+        !state.frameWatch?.returnToTarget && (!(request.replayHistory || state.frameWatch?.refreshed) || !media.seeking)) {
+        const pending = state.pendingPlay = media.play();
+        pending.catch(() => {}).finally(() => { if (state.pendingPlay === pending) state.pendingPlay = null; });
+    }
     if ((!request.play || state.ended) && !media.paused) media.pause();
 
     return {
         WorkId: request.id, Ready: media.readyState >= 2 && media.videoWidth > 0 && media.videoHeight > 0,
         Seeking: media.seeking, Duration: media.duration, Position: media.currentTime, Paused: media.paused,
         Ended: state.ended, Width: media.videoWidth, Height: media.videoHeight, Rate: media.playbackRate,
-        Frames: frames, Presented: state.frameWatch?.presented || 0
+        Frames: frames, Presented: state.frameWatch?.presented || 0, PresentedPosition: state.frameWatch?.position ?? 0,
+        BufferedSeconds: bufferedAhead(media),
+        OpeningStage: state.frameWatch?.returnToTarget ?
+            (request.play ? 'refreshing-playing-frame' : 'refreshing-paused-frame') :
+            media.seeking ? 'seeking' : media.readyState < 2 ? 'buffering' :
+            !frames ? 'decoding' : !state.frameWatch?.presented ? 'presenting' : ''
     };
 }

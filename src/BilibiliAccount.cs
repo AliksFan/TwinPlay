@@ -12,14 +12,15 @@ namespace TwinPlay
 {
     internal sealed class BilibiliAccount
     {
-        private readonly BilibiliAccountProbe probe;
+        private readonly Panel mount;
+        private BilibiliAccountProbe probe;
         private readonly Func<Action> capturePlayerRefresh;
         private readonly DispatcherTimer timer;
         public event Action Changed;
         public PlatformAccountStatus Status { get; private set; }
         private PlatformAccountStatus confirmedStatus;
         private DateTimeOffset nextRefresh;
-        private DateTimeOffset identityExpires;
+        private int sessionRevision;
         private bool refreshing;
         private bool queued;
         private bool stopped;
@@ -27,7 +28,8 @@ namespace TwinPlay
         public BilibiliAccount(Window owner, Func<Action> capturePlayerRefresh)
         {
             this.capturePlayerRefresh = capturePlayerRefresh;
-            probe = new BilibiliAccountProbe((Panel)owner.Content);
+            mount = (Panel)owner.Content;
+            probe = new BilibiliAccountProbe(mount);
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
             timer.Tick += delegate { Refresh(false); };
             owner.Activated += delegate { if (owner.IsLoaded) Refresh(false); };
@@ -36,24 +38,25 @@ namespace TwinPlay
             {
                 stopped = true;
                 timer.Stop();
-                BilibiliLoginWindow.AccountPageClosed -= OnAccountPageClosed;
                 probe.Dispose();
             };
-            BilibiliLoginWindow.AccountPageClosed += OnAccountPageClosed;
         }
 
-        private void OnAccountPageClosed() { Refresh(true); }
+        public void SetSession(PlatformAccountStatus status)
+        {
+            sessionRevision++;
+            probe.Dispose();
+            probe = new BilibiliAccountProbe(mount);
+            confirmedStatus = Status = status;
+            nextRefresh = DateTimeOffset.UtcNow.AddSeconds(5);
+            if (Changed != null)
+                Changed();
+        }
 
         public async void Refresh(bool force)
         {
             if (stopped || (!force && DateTimeOffset.UtcNow < nextRefresh))
                 return;
-            if (force && Status != null)
-            {
-                Status = null;
-                if (Changed != null)
-                    Changed();
-            }
             if (refreshing)
             {
                 queued |= force;
@@ -67,15 +70,16 @@ namespace TwinPlay
                 queued = false;
                 nextRefresh = DateTimeOffset.UtcNow.AddSeconds(4);
                 var refreshPlayer = capturePlayerRefresh();
+                int revision = sessionRevision;
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                RoomLog.Write("BILI_ACCOUNT_PROBE_START");
                 var observed = await probe.ReadAsync();
-                if (stopped || queued)
+                RoomLog.Write("BILI_ACCOUNT_PROBE_DONE outcome=" + observed.Outcome + " elapsedMs=" + elapsed.ElapsedMilliseconds);
+                if (stopped || queued || revision != sessionRevision)
                     continue;
                 if (force)
                     RoomLog.Write("BILI_ACCOUNT_REFRESH " + observed.Outcome);
-                if (observed.Outcome == "signed-in")
-                    identityExpires = DateTimeOffset.UtcNow.AddSeconds(90);
-                if (observed.Outcome == "unavailable" && Status != null && Status.Outcome == "signed-in" &&
-                    DateTimeOffset.UtcNow < identityExpires && !force)
+                if (observed.Outcome == "unavailable" && Status != null && Status.SignedIn)
                     continue;
                 if (observed.Outcome != "unavailable")
                 {
@@ -107,6 +111,11 @@ namespace TwinPlay
         public string Number { get; set; }
         public string IdentityUrl { get; set; }
         public bool SignedIn { get { return Outcome == "signed-in"; } }
+        public bool HasConfirmedIdentity
+        {
+            get { return SignedIn && (!string.IsNullOrEmpty(Uid) ||
+                !string.IsNullOrEmpty(Number) || !string.IsNullOrEmpty(Handle)); }
+        }
     }
 
     internal sealed class BilibiliAccountProbe : IDisposable
@@ -129,16 +138,20 @@ namespace TwinPlay
         private readonly Panel mount;
         private readonly Canvas surface = new Canvas { Visibility = Visibility.Hidden, IsHitTestVisible = false };
         private WebView2 view;
+        private readonly string profile;
         private bool disposed;
 
-        public BilibiliAccountProbe(Panel mount)
+        public BilibiliAccountProbe(Panel mount, string profile = null)
         {
             this.mount = mount;
+            this.profile = profile;
             Panel.SetZIndex(surface, -1);
         }
 
         public async Task<PlatformAccountStatus> ReadAsync()
         {
+            if (disposed)
+                return new PlatformAccountStatus { Outcome = "unavailable" };
             try
             {
                 if (view == null)
@@ -166,10 +179,12 @@ namespace TwinPlay
         {
             if (requested.CoreWebView2 == null)
             {
+                var currentProfile = profile ?? PlatformWebProfiles.Current(true);
                 var environment = await BilibiliBrowser.GetEnvironmentAsync();
                 if (requested != view || disposed)
                     return null;
-                try { await requested.EnsureCoreWebView2Async(environment); }
+                try { await requested.EnsureCoreWebView2Async(environment,
+                    PlatformWebProfiles.Options(environment, currentProfile)); }
                 catch
                 {
                     if (requested == view && !disposed)

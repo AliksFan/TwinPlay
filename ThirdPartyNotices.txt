@@ -2,7 +2,7 @@ LibVLCSharp and LibVLCSharp.WPF 3.10.2
 Authors: VideoLAN and contributors
 License: GNU Lesser General Public License, version 2.1 or later.
 The original assemblies are distributed as separate, replaceable DLLs.
-This folder includes the license and the upstream source for both assemblies.
+The licenses folder includes the license and the upstream source for both assemblies.
 Upstream: https://code.videolan.org/videolan/LibVLCSharp
 Corresponding source: commit 3082c09ca955131c705fc4767fde03e9c4a14999
 
@@ -14,16 +14,23 @@ Upstream: https://github.com/dotnet/maintenance-packages
 
 VLC media player 3.0.24 (Windows x64 native runtime)
 Authors: VideoLAN and contributors.
-The TwinPlay 0.2.0 full portable ZIP includes the unmodified VLC native
-runtime files in libvlc/win-x64. See libvlc/win-x64/COPYING.txt for the
-GNU General Public License included with the VideoLAN distribution.
-Individual components and plugins are subject to their upstream terms.
+Both TwinPlay 0.3.0 release ZIPs include the unmodified VLC native runtime
+in libvlc/win-x64. See libvlc/win-x64/COPYING.txt for the GNU General Public
+License included with the VideoLAN distribution. Upstream terms apply to
+the individual components and plugins.
 VideoLAN distribution: https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.7z
 Corresponding VLC source: https://download.videolan.org/pub/videolan/vlc/3.0.24/vlc-3.0.24.tar.xz
 Third-party build recipes and source references: https://code.videolan.org/videolan/vlc/-/tree/3.0.24/contrib
 
 Microsoft Edge WebView2 SDK 1.0.4258.31
 Copyright (c) Microsoft Corporation.
-See WebView2-LICENSE.txt and WebView2-NOTICE.txt for the SDK terms.
-The Evergreen Runtime is installed separately by Microsoft.
-https://developer.microsoft.com/microsoft-edge/webview2/
+See licenses/WebView2-LICENSE.txt and licenses/WebView2-NOTICE.txt for the SDK terms.
+
+Microsoft Edge WebView2 Runtime (Windows x64)
+Copyright (c) Microsoft Corporation.
+The standard release uses the system's Evergreen Runtime. The portable
+release includes Microsoft Edge WebView2 Fixed Version 159.0.4402.55 in
+WebView2Runtime. Microsoft terms apply to the respective runtime.
+The Fixed Version directory includes Microsoft's
+show_third_party_software_licenses.bat and the bundled component notices.
+Runtime distribution: https://developer.microsoft.com/microsoft-edge/webview2/

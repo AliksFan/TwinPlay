@@ -83,6 +83,14 @@ namespace TwinPlay
             return true;
         }
 
+        internal static int LocalEpisodeNumber(EpisodeSource source)
+        {
+            string key;
+            int number;
+            return source != null && source.FilePath != null && TryGroup(source, out key, out number) &&
+                number <= EpisodePlaylist.MaxSlots ? number : 0;
+        }
+
         private static bool TryGroup(EpisodeSource source, out string key, out int number)
         {
             key = null;

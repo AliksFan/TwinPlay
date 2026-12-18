@@ -15,14 +15,41 @@ namespace TwinPlay
         public readonly int Part;
         public readonly long EpisodeId;
         public readonly string DouyinId;
+        public readonly string Title;
+        public readonly string CoverUrl;
 
-        private ShortWork(ShortPlatform platform, string bvid, int part, long episodeId, string douyinId)
+        private ShortWork(ShortPlatform platform, string bvid, int part, long episodeId, string douyinId,
+            string title = null, string coverUrl = null)
         {
             Platform = platform;
             Bvid = bvid;
             Part = part;
             EpisodeId = episodeId;
             DouyinId = douyinId;
+            Title = title;
+            CoverUrl = coverUrl;
+        }
+
+        public ShortWork WithMetadata(string title, string coverUrl)
+        {
+            title = string.IsNullOrWhiteSpace(title) ? null : title.Trim();
+            if (title != null && title.Length > 160)
+                title = title.Substring(0, 160);
+            return new ShortWork(Platform, Bvid, Part, EpisodeId, DouyinId, title, PublicCover(coverUrl));
+        }
+
+        private string PublicCover(string address)
+        {
+            Uri cover;
+            if (string.IsNullOrEmpty(address) || address.Length > 2048 || !Uri.TryCreate(address, UriKind.Absolute, out cover) ||
+                cover.Scheme != Uri.UriSchemeHttps || !cover.IsDefaultPort || !string.IsNullOrEmpty(cover.UserInfo))
+                return null;
+            bool official = Platform == ShortPlatform.Douyin ?
+                cover.Host.EndsWith(".douyinpic.com", StringComparison.OrdinalIgnoreCase) ||
+                cover.Host.EndsWith(".douyincdn.com", StringComparison.OrdinalIgnoreCase) ||
+                cover.Host.EndsWith(".byteimg.com", StringComparison.OrdinalIgnoreCase) :
+                cover.Host.EndsWith(".hdslb.com", StringComparison.OrdinalIgnoreCase);
+            return official ? cover.AbsoluteUri : null;
         }
 
         public static ShortWork Bilibili(string bvid, int part)
@@ -60,7 +87,7 @@ namespace TwinPlay
         public EpisodeSource ToBilibiliSource()
         {
             if (Platform == ShortPlatform.Bilibili)
-                return new EpisodeSource(Bvid, Part, 0, null);
+                return new EpisodeSource(Bvid, Part, 0, Title);
             if (Platform == ShortPlatform.Bangumi)
                 return new EpisodeSource(EpisodeId, 0, part: Part);
             return null;

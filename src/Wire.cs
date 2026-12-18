@@ -17,7 +17,8 @@ namespace TwinPlay
         UpgradeHello, UpgradeReady, UpgradeCommit, UpgradeBarrier, UpgradeRejected,
         UpgradeVerify, UpgradeVerified, UpgradeActivate, UpgradeActivated, UpgradeAck, UpgradePromoted,
         RoomRouteRoster, RelayAttemptsExhausted, CinemaEdit, CinemaEdited, ShortPublish, ShortFailed, ShortEnded, ShortResult,
-        ShortReserve, ShortReservations, ShortUseReservation
+        ShortReserve, ShortReservations, ShortUseReservation, MemberPlaybackReport, MemberPlaybackSnapshot, ShortNavigate,
+        CinemaUndoPlayback = 64
     }
 
     internal static class Wire
@@ -30,10 +31,23 @@ namespace TwinPlay
         public const double RouteStatusCapability = -48170325;
         public const double ShortReservationProbe = -48170326;
         public const double ShortReservationCapability = -48170327;
+        public const double MemberPlaybackProbe = -48170328;
+        public const double MemberPlaybackCapability = -48170329;
+        public const double ShortHistoryProbe = -48170330;
+        public const double ShortHistoryCapability = -48170331;
+        public const double ShortRecentProbe = -48170332;
+        public const double ShortRecentCapability = -48170333;
+        public const double ShortHistoryPositionProbe = -48170334;
+        public const double ShortHistoryPositionCapability = -48170335;
+        public const double ShortLookaheadProbe = -48170342;
+        public const double ShortLookaheadCapability = -48170343;
+        public const double CinemaUndoProbe = -48170340;
+        public const double CinemaUndoCapability = -48170341;
         private const int MaxPayload = 4096;
         // A Bangumi entry occupies 19 bytes, including the episode and season IDs.
         private const int MaxPlaylistPayload = 19 * EpisodePlaylist.MaxSlots + 36;
         private const int MaxPlaybackPayload = 27 * EpisodePlaylist.MaxSlots + 512;
+        private const int MaxCinemaUndoPayload = MaxPlaybackPayload + 16 * EpisodePlaylist.MaxSlots + sizeof(ushort);
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static byte[] Encode(Message message, Action<BinaryWriter> content = null)
@@ -59,7 +73,7 @@ namespace TwinPlay
             using (var input = new BinaryReader(stream, Utf8, true))
             {
                 int length = input.ReadInt32();
-                if (length < 1 || length > MaxPlaybackPayload)
+                if (length < 1 || length > MaxCinemaUndoPayload)
                     throw new InvalidDataException("Invalid packet length.");
                 byte message = input.ReadByte();
                 if (length > PayloadLimit((Message)message))
@@ -79,6 +93,8 @@ namespace TwinPlay
 
         private static int PayloadLimit(Message message)
         {
+            if (message == Message.CinemaUndoPlayback)
+                return MaxCinemaUndoPayload;
             if (message == Message.PlaybackState || message == Message.CinemaEdit)
                 return MaxPlaybackPayload;
             return message == Message.EpisodePlaylist || message == Message.PlaylistReply || message == Message.JoinedPlaylist
@@ -332,9 +348,10 @@ namespace TwinPlay
             return value;
         }
 
-        public static byte[] Playback(PlaybackState state, bool includeViewing = true)
+        public static byte[] Playback(PlaybackState state, bool includeViewing = true, bool includeCinemaUndo = false)
         {
-            return Encode(Message.PlaybackState, output =>
+            var restored = includeCinemaUndo ? state.Viewing.Cinema.RestoredLocalBindings : null;
+            return Encode(restored == null ? Message.PlaybackState : Message.CinemaUndoPlayback, output =>
             {
                 output.Write(state.Revision);
                 output.Write(state.Playing);
@@ -351,10 +368,19 @@ namespace TwinPlay
                 output.Write((ushort)state.NextSlot);
                 if (includeViewing && state.Viewing != null)
                     state.Viewing.Write(output);
+                if (restored != null)
+                {
+                    output.Write((ushort)restored.Count);
+                    foreach (var pair in restored)
+                    {
+                        output.Write(pair.Key);
+                        output.Write(pair.Value);
+                    }
+                }
             });
         }
 
-        public static PlaybackState ReadPlayback(BinaryReader input)
+        public static PlaybackState ReadPlayback(BinaryReader input, bool includesCinemaUndo = false)
         {
             var state = new PlaybackState(ReadSequence(input), input.ReadBoolean(), input.ReadDouble(), ReadClock(input),
                 ReadSlot(input), ReadSequence(input), ReadSequence(input), input.ReadBoolean(), ReadSlot(input),
@@ -367,6 +393,12 @@ namespace TwinPlay
                 throw new InvalidDataException("Invalid playback state.");
             if (input.BaseStream.Position < input.BaseStream.Length)
                 state = state.WithViewing(RoomViewingState.Read(input, state));
+            if (includesCinemaUndo)
+            {
+                if (state.Viewing == null || state.Viewing.Mode != RoomMode.Cinema)
+                    throw new InvalidDataException("Cinema undo requires a cinema snapshot.");
+                state = state.WithViewing(state.Viewing.WithCinema(state.Viewing.Cinema.ReadRestoredLocalBindings(input)));
+            }
             RequireEnd(input);
             return state;
         }

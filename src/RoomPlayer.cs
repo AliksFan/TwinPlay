@@ -40,10 +40,11 @@ namespace TwinPlay
         private Task<LibVLC> engineOpening;
         private VideoView view;
         private MediaPlayer player;
-        private double localVideoAspect;
         private EpisodeSource source;
         private PlaybackState state;
         private BilibiliBrowser web;
+        private bool cinemaDecoded, cinemaFrameOutput;
+        internal Action<string> StartupCinemaSettled { get; set; }
         private BilibiliBrowser webSampling;
         private bool webRetriedIdentity;
         private string webAccess;
@@ -61,6 +62,7 @@ namespace TwinPlay
         private double appliedRate;
         private double? webPosition;
         private bool inRoom;
+        private bool roomHost;
         private bool holdingForSolo;
         private bool canControl;
         private bool playingLocally;
@@ -72,12 +74,11 @@ namespace TwinPlay
         public RoomPlayer(Window window, Action<PlaybackAction, double, long> request, Action<long> reportVideoEnd,
             Action<long> selectCinemaEntry)
         {
+            CinemaControls.Apply(window);
             this.request = request;
             this.reportVideoEnd = reportVideoEnd;
             this.selectCinemaEntry = selectCinemaEntry;
             surface = (Grid)window.FindName("VideoSurface");
-            surface.SizeChanged += delegate { LayoutLocalVideo(); };
-            window.DpiChanged += delegate { LayoutLocalVideo(); };
             slider = (Slider)window.FindName("SeekVideo");
             play = (Button)window.FindName("TogglePlay");
             previousEpisode = (Button)window.FindName("PreviousEpisode");
@@ -94,6 +95,7 @@ namespace TwinPlay
             resetOffset = (Button)window.FindName("ResetPersonalOffset");
             InitializePlayerControls(window);
             AttachShortPlayerControls();
+            Find<Button>("RetryShortWork").Click += delegate { RetryCurrentPlayback(); };
             InitializeBiliQuality();
             applyOffset.Click += delegate { ApplyOffset(false); };
             resetOffset.Click += delegate { ApplyOffset(true); };
@@ -102,17 +104,31 @@ namespace TwinPlay
                 if (args.Key == Key.Enter)
                 {
                     ApplyOffset(false);
+                    if (!offsetInvalid)
+                        ViewerFocus.ReturnToSurface(offsetInput);
                     args.Handled = true;
                 }
             };
 
+            foreach (var button in new[] { play, previousEpisode, nextEpisode })
+            {
+                ToolTipService.SetShowOnDisabled(button, true);
+                button.IsEnabledChanged += delegate { UpdatePlaybackAccessHints(); };
+            }
             play.Click += delegate { TogglePlayback(); };
             previousEpisode.Click += delegate { NavigateEpisode(false); };
             nextEpisode.Click += delegate { NavigateEpisode(true); };
             slider.PreviewMouseLeftButtonDown += StartSeek;
             slider.PreviewMouseMove += MoveSeek;
             slider.PreviewMouseLeftButtonUp += FinishSeek;
-            slider.LostMouseCapture += delegate { dragging = false; Update(); };
+            slider.LostMouseCapture += delegate
+            {
+                if (dragging)
+                {
+                    dragging = false;
+                    Update();
+                }
+            };
             slider.ValueChanged += delegate
             {
                 if (dragging)
@@ -125,6 +141,10 @@ namespace TwinPlay
             window.Closed += delegate
             {
                 timer.Stop();
+                ClearSoloShortPages("close");
+                if (shortMemoryNotification != null) shortMemoryNotification.Dispose();
+                ClearShortHistoryViews();
+                SetShortPreloadWorks(Enumerable.Empty<ShortWork>());
                 CloseMedia();
                 if (engine != null)
                     engine.Dispose();
@@ -134,7 +154,7 @@ namespace TwinPlay
 
         private void NavigateEpisode(bool forward)
         {
-            if (!canControl || state == null)
+            if (!(forward ? nextEpisode : previousEpisode).IsEnabled)
                 return;
             if (state.Viewing != null && state.Viewing.Mode == RoomMode.Cinema)
             {
@@ -154,21 +174,26 @@ namespace TwinPlay
 
         private bool CanOperate
         {
-            get { return !holdingForSolo && canControl && duration > 0 && state != null && (web == null || !web.Settings); }
+            get { return !holdingForSolo && canControl && duration > 0 && state != null; }
         }
 
-        public void SetRoomAccess(bool shared, bool allowed)
+        public void SetRoomAccess(bool shared, bool allowed, bool asHost = false)
         {
             bool changed = inRoom != shared;
             inRoom = shared;
+            roomHost = shared && asHost;
             canControl = allowed;
             if (changed)
             {
+                ClearSoloShortPages("room");
+                ClearShortHistoryViews();
+                SetShortPreloadWorks(Enumerable.Empty<ShortWork>());
                 ResetOffsetInput();
-                if (state != null && (source == null || !source.IsAvailable))
+                if (state != null && douyin == null && (source == null || !source.IsAvailable))
                     ShowMissingSource();
             }
             UpdateControls();
+            UpdatePlaybackAccessHints();
         }
 
         public async Task<double> PauseAtDisplayedPosition()
@@ -212,15 +237,23 @@ namespace TwinPlay
             return state.WithPlayhead(position, state.Playing && !atEnd);
         }
 
+        public double SoloResumePosition()
+        {
+            if (atEnd)
+                return 0;
+            var position = SnapshotForSolo().Position;
+            return duration > 0 && position >= duration - 0.3 ? 0 : position;
+        }
+
         public void SetState(PlaybackState next, EpisodeSource selected, bool reopen = false,
-            bool joining = false, bool holdFrame = false)
+            bool joining = false, bool holdFrame = false, bool soloCurrentRemoved = false)
         {
             var oldView = state == null ? null : state.Viewing;
             var nextView = next.Viewing;
             var oldMode = oldView == null ? RoomMode.Free : oldView.Mode;
             var nextMode = nextView == null ? RoomMode.Free : nextView.Mode;
             if (nextMode != RoomMode.ShortVideo)
-                douyinRetriedSelection = -1;
+                lastDouyinOpeningRoute = null;
             bool cinema = oldMode == RoomMode.Cinema && nextMode == RoomMode.Cinema;
             bool sameCinemaEntry = cinema && oldView.CurrentCinemaEntryId == nextView.CurrentCinemaEntryId &&
                 oldView.CinemaFinished == nextView.CinemaFinished;
@@ -231,7 +264,9 @@ namespace TwinPlay
             if (shortWork != null && shortWork.Platform == ShortPlatform.Douyin)
                 DouyinWork.TryParse(shortWork.DouyinId, out selectedDouyin);
             bool slotChanged = state == null || state.Slot != next.Slot;
-            bool newEpisode = state == null || oldMode != nextMode || slotChanged && !sameCinemaEntry ||
+            bool sameSoloWork = !inRoom && state != null && state.EpisodeRun == next.EpisodeRun &&
+                selected != null && ReferenceEquals(source, selected);
+            bool newEpisode = state == null || oldMode != nextMode || slotChanged && !sameCinemaEntry && !sameSoloWork ||
                 cinema && !sameCinemaEntry || !joining && !sameShortWork && state.EpisodeRun != next.EpisodeRun;
             bool moved = joining || state == null || state.Timeline != next.Timeline;
             bool changed = moved || state.Playing != next.Playing;
@@ -239,24 +274,56 @@ namespace TwinPlay
                 (douyinWork == null ? null : douyinWork.Id) != (selectedDouyin == null ? null : selectedDouyin.Id);
             if (sameShortWork && oldView.Short.Selection != nextView.Short.Selection)
                 ResetWorkSocial();
+            if (recoveringEnd && !recoveryWork.SameWork(PlaybackHealthKey.From(next)))
+                recoveringEnd = false;
+            if (changed)
+                BeginPlaybackAlignment();
+            if (soloCompletion && (moved || newEpisode || reopen || sourceChanged || inRoom))
+            {
+                soloCompletion = false;
+                if (!newEpisode && !reopen && !sourceChanged)
+                    HideMessage();
+            }
+            bool showRemoval = removedCurrent != soloCurrentRemoved && !inRoom;
+            removedCurrent = soloCurrentRemoved;
+            if (!cinema || !nextView.CinemaFinished)
+                cinemaFinishedByEdit = false;
+            else if (!oldView.CinemaFinished)
+                cinemaFinishedByEdit = oldView.Cinema.Version != nextView.Cinema.Version;
+            var retainShort = !joining && !reopen && shortWork != null && !sameShortWork ? oldShortWork : null;
+            ApplyShortPresentation(oldMode == RoomMode.ShortVideo ? oldView.Short : null,
+                nextMode == RoomMode.ShortVideo ? nextView.Short : null, joining);
+            if (oldMode == RoomMode.ShortVideo && nextMode != RoomMode.ShortVideo)
+            {
+                if (!joining && !inRoom)
+                    ParkSoloShort(oldShortWork);
+                soloShortResumeSelection = 0;
+            }
+            else if (!inRoom && !joining && oldMode != RoomMode.ShortVideo && shortWork != null)
+                soloShortResumeSelection = nextView.Short.Selection;
             state = next;
+            if (oldMode == RoomMode.ShortVideo && nextMode != RoomMode.ShortVideo || joining && nextMode == RoomMode.ShortVideo)
+            {
+                ClearShortHistoryViews();
+                SetShortPreloadWorks(Enumerable.Empty<ShortWork>());
+            }
             holdingForSolo = false;
 
-            if (newEpisode || reopen || sourceChanged)
+            if (newEpisode || reopen || sourceChanged || showRemoval)
             {
                 source = selected;
                 ResetOffsetInput();
                 UpdateAlignmentIdentity();
                 if (selectedDouyin != null)
                 {
-                    OpenDouyin(selectedDouyin, TakeShortPreload(shortWork));
+                    OpenDouyin(selectedDouyin, TakeShortPlayback(shortWork), retainShort: retainShort);
                     return;
                 }
                 if (selected != null && selected.IsAvailable)
                 {
                     if (selected.IsWeb)
                     {
-                        OpenWeb(selected, TakeShortPreload(shortWork));
+                        OpenWeb(selected, TakeShortPlayback(shortWork), retainShort);
                     }
                     else
                         OpenMedia(selected.FilePath);
@@ -264,11 +331,13 @@ namespace TwinPlay
                 }
                 CloseMedia();
                 ShowMissingSource();
+                if (!IsShortVideo && StartupCinemaSettled != null)
+                    StartupCinemaSettled("no-cinema");
                 RoomLog.Write("PLAYER_EPISODE_MISSING slot=" + state.Slot + " episodeRun=" + state.EpisodeRun);
                 UpdateControls();
                 return;
             }
-            if (slotChanged && sameCinemaEntry)
+            if (slotChanged && (sameCinemaEntry || sameSoloWork))
             {
                 SetEpisodeLabel(mediaPart, mediaDetail);
                 UpdateAlignmentIdentity();
@@ -295,52 +364,106 @@ namespace TwinPlay
                 Update(changed, checkLocalState: true, moved: moved);
         }
 
+        private bool soloCompletion;
+        private bool removedCurrent;
+        private bool cinemaFinishedByEdit;
+
+        public void ShowSoloCompletion()
+        {
+            soloCompletion = true;
+            ShowMessage("已看完最后一集。", offerEpisodes: true);
+        }
+
+        private bool freeRoomWaitingForSource;
+        private string roomSyncStatus;
+
+        public void SetRoomSyncStatus(string status)
+        {
+            if (roomSyncStatus == status)
+                return;
+            roomSyncStatus = status;
+            UpdateControls();
+        }
+
+        public void SetFreeRoomWaitingForSource(bool waiting)
+        {
+            if (freeRoomWaitingForSource == waiting)
+                return;
+            freeRoomWaitingForSource = waiting;
+            if (inRoom && state != null && (state.Viewing == null || state.Viewing.Mode == RoomMode.Free) &&
+                (source == null || !source.IsAvailable))
+                ShowMissingSource();
+        }
+
         private void ShowMissingSource()
         {
+            if (source != null && source.FilePath != null && !source.IsAvailable)
+            {
+                SetMediaName(source.Label);
+                ShowMessage("找不到文件 · " + source.Label, offerSelection: true, relocate: true);
+                return;
+            }
+            if (removedCurrent)
+            {
+                SetMediaName("");
+                ShowMessage("当前集已移除，后面没有分集。", offerEpisodes: true);
+                return;
+            }
             var viewing = state.Viewing;
             if (viewing != null && viewing.Mode == RoomMode.Cinema)
             {
                 bool local = viewing.Cinema.At(state.Slot).Source.Kind == EpisodeKind.Local &&
                     viewing.CurrentCinemaEntryId != 0;
-                SetMediaName(local ? "待补片" : "放映厅");
-                ShowMessage(viewing.CinemaFinished ? "分集已播完" : local ? "为共享分集第 " + state.Slot + " 格选择本地视频。" :
-                    "共享分集第 " + state.Slot + " 格为空。", offerSelection: local);
+                SetMediaName("放映厅");
+                ShowMessage(viewing.CinemaFinished ? cinemaFinishedByEdit ? "当前集已移除，后面没有分集。" : "已看完最后一集。" :
+                    local ? "本机缺片 · 为第 " + state.Slot + " 格选择本地视频。" : "等待全房选片",
+                    offerSelection: local, offerEpisodes: viewing.CinemaFinished);
                 return;
             }
             if (viewing != null && viewing.Mode == RoomMode.ShortVideo)
             {
                 SetMediaName("短视频");
-                ShowMessage(viewing.Short.Work == null ? "等待带刷成员选择下一条。" : "暂时无法打开房间指定的作品。");
+                if (viewing.Short.Work == null)
+                    RefreshShortRoomPrompt();
+                else
+                    ShowPlaybackFailure("暂时无法打开房间指定的作品。");
                 return;
             }
             bool empty = !inRoom && state.Slot == 1 && state.LastSlot == 1;
-            SetMediaName(empty ? "" : "待选片");
-            ShowMessage(empty ? "" : "本机还没有第 " + state.Slot + " 集。", offerSelection: true);
+            SetMediaName(empty || inRoom ? "" : "待选片");
+            var missing = inRoom ? freeRoomWaitingForSource ? "等待全房选片" : "本机缺片 · 第 " + state.Slot + " 格" :
+                "本机还没有第 " + state.Slot + " 集。";
+            ShowMessage(empty ? "" : missing, offerSelection: true);
         }
 
-        private async void OpenWeb(EpisodeSource selected, ShortPreload prepared = null)
+        private async void OpenWeb(EpisodeSource selected, ShortPreload prepared = null, ShortWork retainShort = null)
         {
             var openingGeneration = mediaGeneration + 1;
-            CloseMedia();
+            CloseMedia(keepShortBackdrop: IsShortVideo && inRoom && shortSlide == null, retainShort: retainShort);
             if (mediaGeneration != openingGeneration)
             {
                 if (prepared != null)
                     ReleaseShortPreload(prepared);
                 return;
             }
-            var opened = prepared == null ? new BilibiliBrowser(watchInput: true, shortVideo: IsShortVideo) : prepared.Bilibili;
+            var opened = prepared == null ? new BilibiliBrowser(watchInput: true, shortVideo: IsShortVideo,
+                startupCinema: !IsShortVideo && StartupCinemaSettled != null) : prepared.Bilibili;
             web = opened;
             opened.MediaInput += OnMediaInput;
             opened.ShortcutInput += OnWebShortcut;
             if (prepared == null)
-                surface.Children.Add(opened.View);
-            else
-                opened.View.IsEnabled = true;
+            {
+                if (shortBackdrop == null && (!IsShortVideo || inRoom && !shortTransitionOwnsBackdrop))
+                    surface.Children.Add(opened.View);
+                else
+                    MountShortPreload(opened.View);
+            }
+            opened.View.IsEnabled = true;
             SetMediaName(selected.ShowTitle ?? selected.Title ?? selected.WebIdentity, selected.PartLabel,
                 selected.ShowTitle != null && selected.Title != selected.ShowTitle ? selected.Title : null);
             webOpening = PlaybackState.Now;
             TrackShortOpening(prepared);
-            ShowMessage("正在打开 B 站视频…");
+            ShowMessage(IsShortVideo ? "画面准备中" : inRoom ? "正在加载 B 站视频…" : "正在打开 B 站视频…");
             UpdateControls();
             if (web == opened && prepared == null)
                 await opened.OpenAsync(selected);
@@ -348,28 +471,7 @@ namespace TwinPlay
                 UpdateWeb();
         }
 
-        private void ToggleWebSettings()
-        {
-            if (web == null)
-                return;
-            bool open = !web.Settings;
-            web.SetSettings(open);
-            if (open)
-                web.SetMuted(true);
-            SetOfficialPage(open);
-            if (open)
-                HideMessage();
-            else
-            {
-                Keyboard.Focus(chrome);
-                if (duration == 0)
-                    ShowMessage("正在打开 B 站视频…");
-                // Returning from the official page reapplies the current room time immediately.
-                webSerial++;
-            }
-            webSampleAfter = 0;
-            UpdateControls();
-        }
+        public event Action<EpisodeSource, BilibiliSample> EpisodeNameResolved;
 
         private async void UpdateWeb()
         {
@@ -391,35 +493,44 @@ namespace TwinPlay
                 if (!browser.Settings)
                 {
                     browser.View.Visibility = Visibility.Hidden;
-                    ShowMessage(browser.Error, offerSelection: true);
+                    ShowPlaybackFailure(browser.Error);
                 }
                 UpdateControls();
                 return;
             }
-            if (duration == 0 && webAccess == null && now - webOpening > 25 && !browser.Settings)
-                ShowMessage("B 站视频还未就绪。可检查网络、登录状态或重新打开片源。");
+            if (!browser.Settings && webAccess == null && now - webOpening > WebOpenTimeout &&
+                (IsShortVideo ? !shortForegroundPresented : duration == 0))
+                ShowPlaybackFailure(IsShortVideo ? "B 站迟迟没有呈现画面。" : "B 站视频尚未就绪。请重新加载或检查网络。");
             ExpireWebQuality(now);
             if (ShortHandoffPending || webSampling == browser || now < webSampleAfter)
                 return;
             var room = state;
             var serial = webSerial;
-            var target = room.PositionAt(now) + PersonalOffset;
+            var target = (StartingShortAtSavedPosition ? room.Position : room.PositionAt(now)) + PersonalOffset;
             var localPlay = room.Playing && target >= 0;
             var quality = pendingWebQuality;
             var qualityRequest = quality.HasValue ? webQualityRequest : 0;
             webSampling = browser;
-            webSampleAfter = now + 0.18;
+            webSampleAfter = now + ShortOpeningSampleInterval;
             BilibiliSample sample;
             try
             {
                 sample = await browser.StepAsync(target, localPlay, serial, source.Cid == 0, room.Rate,
-                    volume.Value / 100, muted || !shortForegroundRevealed && openingShortUrl != null, webSubtitle,
+                    volume.Value / 100, muted || !shortForegroundPresented && openingShortUrl != null, webSubtitle,
                     danmakuOptions: danmakuPanel.IsVisible,
-                    quality: quality, qualityRequest: qualityRequest, measurePresentation: shortForegroundRevealed);
+                    quality: quality, qualityRequest: qualityRequest, measurePresentation: CanMeasureShortPresentation,
+                    firstShortFrame: IsShortVideo && !shortForegroundPresented, replayHistory: StartingShortAtSavedPosition,
+                    measureCinema: !IsShortVideo && StartupCinemaSettled != null && !cinemaFrameOutput);
             }
             finally { if (webSampling == browser) webSampling = null; }
-            if (web != browser || serial != webSerial || sample == null || holdingForSolo)
+            if (web != browser || serial != webSerial || holdingForSolo)
                 return;
+            if (sample == null)
+            {
+                ObserveWebPlayback(false, false, false, target, 0);
+                return;
+            }
+            ObserveShortOpeningStage(sample.OpeningStage);
             var access = sample.AccessMessage;
             if (access != null)
             {
@@ -435,14 +546,20 @@ namespace TwinPlay
                 if (!browser.Settings)
                 {
                     browser.View.Visibility = Visibility.Hidden;
-                    ShowMessage(access, offerSelection: true);
+                    ShowPlaybackFailure(sample.Access == "trial" ?
+                        "B 站当前仅提供试看。请在右上角「账号管理」检查登录及会员权益。" : access);
                 }
                 UpdateControls();
                 return;
             }
             if (source.ResolvePlayback(sample))
+            {
                 SetMediaName(source.ShowTitle ?? source.Title ?? source.WebIdentity, source.PartLabel,
                     source.ShowTitle != null && source.Title != source.ShowTitle ? source.Title : null);
+                var resolved = EpisodeNameResolved;
+                if (resolved != null && !IsShortVideo)
+                    resolved(source, sample);
+            }
             if (sample.Mismatch || sample.MissingPart || source.Cid != 0 && sample.Cid != 0 && sample.Cid != source.Cid)
             {
                 if (ShouldRetryShortCold(true))
@@ -458,7 +575,8 @@ namespace TwinPlay
                 UpdateControls();
                 if (!browser.Settings)
                 {
-                    ShowMessage(source.IsBangumi ? "正在恢复房间指定的番剧…" : "正在恢复房间指定的 B 站分 P…");
+                    if (!webRetriedIdentity)
+                        ShowMessage(source.IsBangumi ? "正在恢复房间指定的番剧…" : "正在恢复房间指定的 B 站分 P…");
                 }
                 if (!webRetriedIdentity)
                 {
@@ -468,8 +586,8 @@ namespace TwinPlay
                 }
                 else if (!browser.Settings)
                 {
-                    ShowMessage(source.IsBangumi ? "B 站页面没有打开指定的番剧，请重新打开这个来源。" :
-                        "B 站页面没有打开指定的 P，请重新打开这个来源。", offerSelection: true);
+                    ShowPlaybackFailure(source.IsBangumi ? "B 站页面没有打开指定的番剧。" :
+                        "B 站页面没有打开指定的分 P。");
                     UpdateControls();
                 }
                 return;
@@ -494,17 +612,23 @@ namespace TwinPlay
             bool shouldPlay = localPlay && target < sample.Duration && !sample.Ended;
             bool applied = sample.Ready && sample.Paused == !shouldPlay &&
                 (sample.Ended || Math.Abs(sample.Position - LocalPosition(target, sample.Duration)) < (shouldPlay ? 1 : 0.27));
-            if (applied)
-                ObserveShortForeground(browser.View, sample.Frames, sample.Presented);
+            if (!browser.Settings && sample.Ready && !sample.Seeking)
+            {
+                ReadWebVideoAspect(sample.Width, sample.Height);
+                ObserveShortForeground(browser.View, browser.NavigationStamp, sample.Frames, sample.Presented,
+                    sample.Position, sample.Duration, sample.BufferedSeconds);
+            }
             if (opening)
             {
                 if (!applied)
                     return;
-                HideMessage();
+                if (!IsShortVideo)
+                    HideMessage();
                 RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
                     "BILI_PLAYER_OPENED slot={0} episodeRun={1} bv={2} p={3} cid={4} frame={5}x{6} elapsed={7:F2} runtime={8}{9}",
                     room.Slot, room.EpisodeRun, source.Bvid, source.Part, sample.Cid, sample.Width, sample.Height,
                     now - webOpening, browser.RuntimeVersion, source.IsBangumi ? " source=" + source.WebIdentity : ""));
+                browser.FlushOpeningTimings();
             }
             if (sample.Duration > 0 && sample.Duration != duration)
             {
@@ -512,6 +636,21 @@ namespace TwinPlay
                 updatingSlider = true;
                 slider.Maximum = duration;
                 updatingSlider = false;
+            }
+            if (!IsShortVideo && !cinemaDecoded && sample.Frames > 0 && !browser.Settings)
+            {
+                cinemaDecoded = true;
+                RoomLog.Write("BILI_CINEMA_DECODED slot=" + room.Slot + " episodeRun=" + room.EpisodeRun + " decoded=" + sample.Frames);
+            }
+            if (!IsShortVideo && !cinemaFrameOutput && applied && !browser.Settings &&
+                sample.Frames > 0 && sample.Presented > 0 && browser.View.IsVisible &&
+                cover.Visibility == Visibility.Collapsed &&
+                Math.Abs(sample.CinemaFramePosition - sample.Position) < (shouldPlay ? 0.55 : 0.15))
+            {
+                RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
+                    "BILI_CINEMA_FRAME slot={0} episodeRun={1} decoded={2} compositor={3} position={4:F3}",
+                    room.Slot, room.EpisodeRun, sample.Frames, sample.Presented, sample.CinemaFramePosition));
+                ReportCinemaFrame("bili-frame");
             }
             if (applied && (webApplied != serial || sample.Rate != appliedRate))
             {
@@ -522,14 +661,16 @@ namespace TwinPlay
                     room.Slot, room.Timeline, target, sample.Position, !sample.Paused, sample.Cid, sample.Rate));
             }
             if (applied && !browser.Settings)
-                browser.SetMuted(muted);
+                browser.SetMuted(muted || IsShortVideo && !shortForegroundPresented);
             atEnd = sample.Ended || target >= duration && sample.Ready && sample.Position >= duration - 0.25;
             if (sample.Cid == source.Cid && sample.Duration > 0 && (!source.IsBangumi || sample.Ready))
             {
                 webPosition = sample.Position;
                 ShowPosition(atEnd ? duration : sample.Position);
             }
-            if (!opening && sample.Ended && room.Playing && target >= duration - 0.85 && webEndedTimeline != room.Timeline)
+            ObserveWebPlayback(sample.Ready && !sample.Seeking, sample.Paused, atEnd, target, sample.Position);
+            if (!recoveringEnd && !opening && (!IsShortVideo || shortForegroundPresented) && sample.Ended && room.Playing &&
+                target >= duration - 0.85 && webEndedTimeline != room.Timeline)
             {
                 webEndedTimeline = room.Timeline;
                 RoomLog.Write("PLAYER_VIDEO_ENDED BILI " + room);
@@ -541,9 +682,10 @@ namespace TwinPlay
         private async void OpenMedia(string path)
         {
             CloseMedia();
+            RoomLog.Write("VLC_OPEN_START");
             FindLocalSubtitles(path);
             SetMediaName(Path.GetFileNameWithoutExtension(path));
-            ShowMessage("正在打开视频…");
+            ShowMessage(inRoom ? "正在加载视频…" : "正在打开视频…");
             UpdateControls();
             int generation = mediaGeneration;
             var opening = engineOpening;
@@ -601,6 +743,8 @@ namespace TwinPlay
             {
                 if (generation != mediaGeneration || player != opened || opened.Hwnd == IntPtr.Zero || openDeadline == 0)
                     return;
+                var fileOpen = System.Diagnostics.Stopwatch.StartNew();
+                RoomLog.Write("VLC_MEDIA_PLAY_START");
                 using (var media = new Media(engine, path, FromType.FromPath))
                 {
                     media.AddOption(":play-and-pause");
@@ -609,7 +753,9 @@ namespace TwinPlay
                     // leaving the old decoded picture on screen after a paused seek.
                     if (VlcRuntime.IsMp4Family(path))
                         media.AddOption(":demux=avformat");
-                    if (!opened.Play(media))
+                    bool started = opened.Play(media);
+                    RoomLog.Write("VLC_MEDIA_PLAY_RETURN started=" + started + " elapsedMs=" + fileOpen.ElapsedMilliseconds);
+                    if (!started)
                         FailMedia("VLC 无法打开此视频。");
                     else
                         opened.Mute = true;
@@ -622,50 +768,8 @@ namespace TwinPlay
         private void FailMedia(string text)
         {
             CloseMedia();
-            ShowMessage(text, offerSelection: true);
+            ShowPlaybackFailure(text);
             UpdateControls();
-        }
-
-        private void ReadLocalVideoAspect()
-        {
-            using (var media = player.Media)
-            {
-                var tracks = media == null ? null : media.Tracks;
-                if (tracks == null)
-                    return;
-                int selected = player.VideoTrack;
-                var video = tracks.FirstOrDefault(track => track.TrackType == TrackType.Video && track.Id == selected);
-                if (video.TrackType != TrackType.Video)
-                    video = tracks.FirstOrDefault(track => track.TrackType == TrackType.Video);
-                if (video.TrackType != TrackType.Video)
-                    return;
-                var format = video.Data.Video;
-                if (format.Width == 0 || format.Height == 0)
-                    return;
-                double aspect = (double)format.Width / format.Height;
-                if (format.SarNum > 0 && format.SarDen > 0)
-                    aspect *= (double)format.SarNum / format.SarDen;
-                if (format.Orientation >= VideoOrientation.LeftTop)
-                    aspect = 1 / aspect;
-                localVideoAspect = aspect;
-            }
-            LayoutLocalVideo();
-        }
-
-        private void LayoutLocalVideo()
-        {
-            double width = surface.ActualWidth, height = surface.ActualHeight;
-            if (view == null || localVideoAspect <= 0 || width <= 0 || height <= 0)
-                return;
-            // Grow the native presenter around the viewport center. Its parent HWND clips
-            // the excess without changing the source format VLC uses for snapshots.
-            double extraX = Math.Max(0, height * localVideoAspect - width) / 2;
-            double extraY = Math.Max(0, width / localVideoAspect - height) / 2;
-            // Cover native integer rounding when VLC fits a picture to the presenter.
-            var padding = VisualTreeHelper.GetDpi(surface);
-            extraX += 2 / padding.DpiScaleX;
-            extraY += 2 / padding.DpiScaleY;
-            view.Margin = new Thickness(-extraX, -extraY, -extraX, -extraY);
         }
 
         private string mediaPart;
@@ -673,7 +777,6 @@ namespace TwinPlay
 
         private void SetMediaName(string title, string part = null, string detail = null)
         {
-            Find<Border>("SourceTitle").Visibility = IsShortVideo || title.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             name.Text = title;
             mediaPart = part;
             mediaDetail = detail;
@@ -682,58 +785,118 @@ namespace TwinPlay
 
         private void SetEpisodeLabel(string part, string detail)
         {
-            string slot = "第 " + state.Slot + " 集";
-            if (state.Viewing != null && state.Viewing.Mode == RoomMode.ShortVideo)
-                slot = "短视频";
-            string label = part ?? slot;
+            if (IsShortVideo)
+            {
+                UpdateShortLeaderLabel();
+                return;
+            }
+            name.Visibility = Visibility.Visible;
+            UpdateSourceTitleVisibility(web != null && web.Settings);
+            string slot = "第 " + state.Slot + " 格";
+            string label = part ?? "";
             if (!string.IsNullOrWhiteSpace(detail))
-                label += " · " + detail;
-            if (part != null && part != slot)
-                label += " · " + slot;
+                label = label.Length == 0 ? detail : label + " · " + detail;
+            if (!currentEpisodeRowVisible && label != slot)
+                label = label.Length == 0 ? slot : label + " · " + slot;
             episodeName.Text = label;
-            episodeName.Visibility = IsShortVideo && name.Text == label ? Visibility.Collapsed : Visibility.Visible;
+            episodeName.Visibility = label.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             System.Windows.Automation.AutomationProperties.SetHelpText(episodeName, slot);
         }
 
-        private void ShowMessage(string text, bool offerSelection = false)
+        private bool episodeListVisible, currentEpisodeRowVisible, currentFillVisible;
+        private bool offerMissingActions, offerOpenEpisodes;
+
+        public void SetEpisodePanelVisibility(bool listVisible, bool rowVisible, bool fillVisible)
+        {
+            episodeListVisible = listVisible;
+            currentEpisodeRowVisible = rowVisible;
+            currentFillVisible = fillVisible;
+            if (state != null && !IsShortVideo)
+            {
+                SetEpisodeLabel(mediaPart, mediaDetail);
+                UpdateEpisodeRecoveryActions();
+            }
+        }
+
+        private void UpdateEpisodeRecoveryActions()
+        {
+            bool showMissing = offerMissingActions && !currentFillVisible && !IsShortVideo;
+            Find<WrapPanel>("ChooseMissing").Visibility = showMissing ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("OpenEndedEpisodes").Visibility = offerOpenEpisodes && !episodeListVisible && !IsShortVideo
+                ? Visibility.Visible : Visibility.Collapsed;
+
+            bool clearResultInList = episodeListVisible && offerOpenEpisodes &&
+                (removedCurrent || cinemaFinishedByEdit) && (!inRoom || canControl);
+            bool inlineRecovery = offerMissingActions && currentFillVisible &&
+                (!freeRoomWaitingForSource || state != null && state.Viewing != null && state.Viewing.Mode != RoomMode.Free);
+            bool hideCard = !IsShortVideo && (clearResultInList || inlineRecovery);
+            cover.Opacity = hideCard ? 0 : 1;
+            cover.IsHitTestVisible = !hideCard;
+            cover.Margin = new Thickness(20, 55, episodeListVisible && showMissing ? sidebar.Width + 24 : 20, 90);
+        }
+
+        private void ShowMessage(string text, bool offerSelection = false, bool offerRetry = false,
+            bool relocate = false, bool offerEpisodes = false)
         {
             message.Text = text;
             message.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            Find<WrapPanel>("ChooseMissing").Visibility = offerSelection ? Visibility.Visible : Visibility.Collapsed;
+            offerMissingActions = offerSelection;
+            offerOpenEpisodes = offerEpisodes;
+            UpdateEpisodeRecoveryActions();
             var viewing = state == null ? null : state.Viewing;
             bool cinema = viewing != null && viewing.Mode == RoomMode.Cinema;
-            if (IsShortVideo)
-                Find<WrapPanel>("ChooseMissing").Visibility = Visibility.Collapsed;
-            Find<Button>("RetryShortWork").Visibility = IsShortVideo && offerSelection && viewing.Short.Work != null ?
-                Visibility.Visible : Visibility.Collapsed;
-            Find<Button>("ChooseMissingBilibili").Visibility = cinema ? Visibility.Collapsed : Visibility.Visible;
+            Find<Button>("StartShortRoom").Visibility = Visibility.Collapsed;
+            var retry = Find<Button>("RetryShortWork");
+            retry.Content = IsShortVideo ? "重试" : "重新加载";
+            retry.Visibility = offerRetry ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("ChooseMissingVideo").Content = relocate ? "重新定位" : cinema ? "补片" : "打开视频";
+            Find<Button>("ChooseMissingBilibili").Visibility = cinema || relocate ? Visibility.Collapsed : Visibility.Visible;
             Find<Button>("ChooseMissingVideo").Visibility = !cinema || viewing.Cinema.At(state.Slot).Source.Kind == EpisodeKind.Local ?
                 Visibility.Visible : Visibility.Collapsed;
-            cover.Visibility = Visibility.Visible;
+            bool waitingForShortFrame = IsShortVideo && state.Viewing.Short.Work != null &&
+                !playbackFailed && webAccess == null && (web != null || douyin != null);
+            cover.Visibility = waitingForShortFrame ? Visibility.Collapsed : Visibility.Visible;
+            RenderShortPages();
             ShowPlaybackControls();
         }
 
         private void HideMessage()
         {
+            playbackFailed = false;
             cover.Visibility = Visibility.Collapsed;
             if (web != null)
                 web.View.Visibility = Visibility.Visible;
             if (douyin != null)
                 douyin.View.Visibility = Visibility.Visible;
+            OnShortPresentationVisible();
             ShowPlaybackControls();
         }
 
-        private void CloseMedia()
+        private void CloseMedia(bool keepShortBackdrop = false, ShortWork retainShort = null)
         {
+            PrepareShortMediaSwitch();
+            keepShortBackdrop &= !shortTransitionOwnsBackdrop;
+            bool holdPresentedFrame = keepShortBackdrop && shortForegroundPresented;
+            if (!keepShortBackdrop)
+                ReleaseShortBackdrop();
+            if (!IsShortVideo)
+                openingShortSelection = 0;
+            ResetWorkSocial();
+            ParkShortHistoryView(retainShort);
+            shortPlayableStamp = 0;
             openingShortUrl = null;
             shortOpeningPath = ShortOpeningPath.Cold;
             shortHandoffPending = null;
-            shortForegroundDecoded = shortForegroundPresented = false;
-            ClosePlatformEffects();
+            shortForegroundReadyNotified = shortForegroundPresented = false;
+            ClosePlatformEffects(holdPresentedFrame);
             ResetSubtitles();
+            ResetAudioTracks();
             appliedRate = 0;
             ResetDanmaku();
             mediaGeneration++;
+            cinemaDecoded = cinemaFrameOutput = false;
+            playbackFailed = false;
+            webHealthAt = 0;
             webSerial++;
             webEndedTimeline = -1;
             webSampleAfter = 0;
@@ -741,6 +904,14 @@ namespace TwinPlay
             webAccess = null;
             webPosition = null;
             var closingWeb = web;
+            if (closingWeb != null && holdPresentedFrame && !closingWeb.Settings)
+            {
+                closingWeb.MediaInput -= OnMediaInput;
+                closingWeb.ShortcutInput -= OnWebShortcut;
+                closingWeb.HoldFrame();
+                HoldShortBackdrop(closingWeb.View, closingWeb);
+                closingWeb = null;
+            }
             web = null;
             ResetWebQuality();
             if (closingWeb != null)
@@ -758,8 +929,8 @@ namespace TwinPlay
                 player.Dispose();
                 view = null;
                 player = null;
-                localVideoAspect = 0;
             }
+            videoAspect = 0;
             openDeadline = 0;
             openingPosition = null;
             vlcBuffering = null;
@@ -784,6 +955,8 @@ namespace TwinPlay
         private void Update(bool changed = false, bool checkLocalState = false, bool moved = false)
         {
             UpdatePlaybackControls();
+            CheckShortMemoryPressure();
+            UpdateShortPreloadBudget();
             if (web != null)
             {
                 UpdateWeb();
@@ -814,7 +987,7 @@ namespace TwinPlay
                 }
                 UpdateLocalSubtitles(now);
                 var target = state.PositionAt(now) + PersonalOffset;
-                var desired = LocalPosition(target, duration);
+                var desired = VlcTarget(target, duration);
                 if (atEnd && moved && target < duration)
                 {
                     // A paused seek can update VLC's clock while its video output still holds the end frame.
@@ -847,11 +1020,15 @@ namespace TwinPlay
                     player.SetPause(false);
                 if (opened)
                     ApplyAudio();
+                if (!cinemaFrameOutput && !immediateSeek && player.VoutCount > 0 && cover.Visibility == Visibility.Collapsed)
+                    ObserveVlcCinemaFrame();
 
+                if (shouldPlay && nativeState == VLCState.Playing && offset <= DriftTolerance && !immediateSeek && !correctDrift)
+                    ObserveRecoveryProgress(actualPosition);
                 playingLocally = shouldPlay;
                 atEnd = ended;
                 ShowPosition(atEnd ? duration : Math.Max(0, player.Time / 1000.0));
-                if (naturalEnd)
+                if (naturalEnd && !recoveringEnd)
                 {
                     RoomLog.Write("PLAYER_VIDEO_ENDED " + state);
                     reportVideoEnd(state.Timeline);
@@ -866,6 +1043,29 @@ namespace TwinPlay
             UpdateControls();
         }
 
+        private void ObserveVlcCinemaFrame()
+        {
+            using (var media = player.Media)
+            {
+                if (media == null)
+                    return;
+                var statistics = media.Statistics;
+                if (statistics.DecodedVideo <= 0 || statistics.DisplayedPictures <= 0 || !view.IsVisible)
+                    return;
+                RoomLog.Write(string.Format(CultureInfo.InvariantCulture,
+                    "VLC_CINEMA_FRAME slot={0} episodeRun={1} decoded={2} output={3} position={4:F3}",
+                    state.Slot, state.EpisodeRun, statistics.DecodedVideo, statistics.DisplayedPictures, player.Time / 1000.0));
+                ReportCinemaFrame("vlc-frame");
+            }
+        }
+
+        private void ReportCinemaFrame(string reason)
+        {
+            cinemaFrameOutput = true;
+            if (StartupCinemaSettled != null)
+                StartupCinemaSettled(reason);
+        }
+
         private bool CheckOpening()
         {
             var length = player.Length;
@@ -873,19 +1073,29 @@ namespace TwinPlay
             var now = PlaybackState.Now;
             player.Mute = true;
             if (state != null && length > 0 && player.VoutCount > 0 && player.IsSeekable && player.CanPause &&
-                VlcReady && now < openDeadline)
+                now < openDeadline)
             {
+                var lengthSeconds = length / 1000.0;
+                var target = state.PositionAt(now) + PersonalOffset;
+                var desired = VlcTarget(target, lengthSeconds);
+                bool holding = !state.Playing || target <= 0 || target >= lengthSeconds;
+                if (!VlcReady)
+                {
+                    // A seek just before the end can run out of packets while the room clock advances past it.
+                    if (nativeState == VLCState.Paused && recoveringEnd && target >= lengthSeconds && openingPosition.HasValue &&
+                        Math.Abs(desired - openingPosition.Value) > SeekTolerance && now - lastSeek >= .35)
+                    {
+                        openingPosition = desired;
+                        SeekVlc(desired, now);
+                    }
+                    return false;
+                }
                 if (nativeState != VLCState.Paused)
                 {
                     if (nativeState == VLCState.Playing)
                         player.SetPause(true);
                     return false;
                 }
-
-                var lengthSeconds = length / 1000.0;
-                var target = state.PositionAt(now) + PersonalOffset;
-                var desired = LocalPosition(target, lengthSeconds);
-                bool holding = !state.Playing || target <= 0 || target >= lengthSeconds;
                 if (!openingPosition.HasValue || holding && Math.Abs(desired - openingPosition.Value) > SeekTolerance)
                 {
                     // A startup time can report the seek target while VLC is already displaying a later picture.
@@ -908,7 +1118,8 @@ namespace TwinPlay
             if (now >= openDeadline)
             {
                 RoomLog.Write("PLAYER_OPEN_TIMEOUT state=" + player.State + " vout=" + player.VoutCount +
-                    " seekable=" + player.IsSeekable + " pausable=" + player.CanPause + " hasLength=" + (length > 0));
+                    " seekable=" + player.IsSeekable + " pausable=" + player.CanPause + " hasLength=" + (length > 0) +
+                    " timeMs=" + player.Time + " buffering=" + vlcBuffering.Completed + "/" + requiredBuffering);
                 FailMedia("视频打开超时，或文件不支持暂停和跳转。");
             }
             return false;
@@ -945,31 +1156,44 @@ namespace TwinPlay
             return Math.Max(0, Math.Min(roomPosition, clipDuration - Math.Min(0.09, clipDuration / 8)));
         }
 
+        private double VlcTarget(double roomPosition, double clipDuration)
+        {
+            // The last packets of a shorter local clip may not complete VLC's paused seek buffer.
+            // A recovery beyond that clip holds a decoded frame just before the tail.
+            return recoveringEnd && roomPosition >= clipDuration
+                ? clipDuration - Math.Min(1.5, clipDuration / 3)
+                : LocalPosition(roomPosition, clipDuration);
+        }
+
+        private void UpdateEpisodeStepAccess()
+        {
+            bool available = !IsReadingWorkComments && !holdingForSolo && canControl && state != null && (web == null || !web.Settings);
+            previousEpisode.IsEnabled = available && state.PreviousSlot != 0;
+            nextEpisode.IsEnabled = available && state.NextSlot != 0;
+            previousEpisode.Visibility = !IsShortVideo && previousEpisode.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            nextEpisode.Visibility = !IsShortVideo && nextEpisode.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        }
+
         private void UpdateControls()
         {
             UpdateSharedControls();
-            play.IsEnabled = slider.IsEnabled = CanOperate;
-            bool canSwitchEpisode = !holdingForSolo && canControl && state != null && (web == null || !web.Settings);
-            previousEpisode.Visibility = nextEpisode.Visibility = IsShortVideo ? Visibility.Collapsed : Visibility.Visible;
-            previousEpisode.IsEnabled = canSwitchEpisode && state.PreviousSlot != 0;
-            nextEpisode.IsEnabled = canSwitchEpisode && state.NextSlot != 0;
-            offsetInput.IsEnabled = applyOffset.IsEnabled = resetOffset.IsEnabled = inRoom && !IsShortVideo && source != null && !holdingForSolo;
-            UpdatePlatformInteractionButton();
-            if (!CanOperate && dragging)
+            play.IsEnabled = slider.IsEnabled = CanOperate && !(web != null && web.Settings);
+            play.Visibility = play.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            if (dragging && !slider.IsEnabled)
                 slider.ReleaseMouseCapture();
+            UpdateSeekScope();
+            UpdateEpisodeStepAccess();
+            UpdatePlatformInteractionButton();
             var icon = state != null && state.Playing ? PauseIcon : PlayIcon;
             if (playIcon.Data != icon)
             {
                 playIcon.Data = icon;
                 System.Windows.Automation.AutomationProperties.SetName(play, icon == PauseIcon ? "暂停" : "播放");
             }
-            var text = inRoom ? canControl ? "可控制播放" : "跟随观看" : "单人观看";
-            if (state != null)
-                text += (inRoom ? " · 房间" : " · ") + (state.Playing ? "播放中" : "已暂停");
-            if (inRoom && !IsShortVideo && source != null)
-                text += " · 个人偏移 " + SignedOffset(PersonalOffset) + " 秒";
+            string playbackLabel = state == null ? "" : state.Playing ? "播放中" : "已暂停";
+            var text = IsShortVideo ? ShortPlaybackStatusText() : roomSyncStatus != null ? roomSyncStatus + " · 本机" + playbackLabel : playbackLabel;
             if (atEnd)
-                text += douyin != null ? " · 抖音视频已结束" : web == null ? " · 本地视频已结束" : " · B 站视频已结束";
+                text += !inRoom && state != null && state.NextSlot == 0 ? " · 已看完最后一集" : douyin != null ? " · 抖音视频已结束" : web == null ? " · 本地视频已结束" : " · B 站视频已结束";
             else if (state != null && source != null && state.PositionAt(PlaybackState.Now) + PersonalOffset < 0)
                 text += " · 等待片头";
             if (offsetInvalid)
@@ -977,7 +1201,7 @@ namespace TwinPlay
             if (subtitleError != null)
                 text += " · " + subtitleError;
             // The native presenter draws above WPF while it loads the first frame.
-            if (duration == 0 && (web != null && !web.Settings && web.View.IsVisible || douyin != null))
+            if (!IsShortVideo && duration == 0 && (web != null && !web.Settings && web.View.IsVisible || douyin != null))
                 text += " · " + message.Text;
             if (status.Text != text)
                 status.Text = text;
@@ -1011,9 +1235,8 @@ namespace TwinPlay
 
         private void StartSeek(object sender, MouseButtonEventArgs args)
         {
-            if (!CanOperate)
+            if (!slider.IsEnabled)
                 return;
-            slider.Focus();
             dragging = slider.CaptureMouse();
             if (dragging)
                 SetSeekPreview(args);
@@ -1022,7 +1245,7 @@ namespace TwinPlay
 
         private void MoveSeek(object sender, MouseEventArgs args)
         {
-            if (dragging)
+            if (dragging && args.LeftButton == MouseButtonState.Pressed)
                 SetSeekPreview(args);
         }
 
@@ -1033,10 +1256,9 @@ namespace TwinPlay
             SetSeekPreview(args);
             var position = slider.Value;
             ShowPlaybackControls();
+            dragging = false;
             slider.ReleaseMouseCapture();
-            if (slider.IsKeyboardFocused)
-                Keyboard.Focus(chrome);
-            if (CanOperate)
+            if (slider.IsEnabled && CanOperate)
                 SeekRoom(position);
             args.Handled = true;
         }

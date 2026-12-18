@@ -1,5 +1,5 @@
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.2.0'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.3.0'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'TwinPlayBuild\LibVLCSharp'),
     [string]$DependencyManifest
 )
@@ -105,6 +105,7 @@ $references += @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.
 $arguments = @('/nologo', '/utf8output', '/codepage:65001', '/optimize+', '/target:winexe', '/platform:x64',
     '/warnaserror+', "/out:$output", "/win32manifest:$src\app.manifest",
     "/resource:$src\MainWindow.xaml,TwinPlay.MainWindow.xaml",
+    "/resource:$src\CinemaControls.xaml,TwinPlay.CinemaControls.xaml",
     "/resource:$src\BilibiliDialog.xaml,TwinPlay.BilibiliDialog.xaml",
     "/resource:$src\BilibiliLoginWindow.xaml,TwinPlay.BilibiliLoginWindow.xaml",
     "/resource:$src\FrameAlignment.xaml,TwinPlay.FrameAlignment.xaml",
@@ -113,6 +114,7 @@ $arguments = @('/nologo', '/utf8output', '/codepage:65001', '/optimize+', '/targ
     "/resource:$src\BilibiliShortFeed.js,TwinPlay.BilibiliShortFeed.js",
     "/resource:$src\BilibiliInteractions.js,TwinPlay.BilibiliInteractions.js",
     "/resource:$src\WorkSocial.js,TwinPlay.WorkSocial.js",
+    "/resource:$src\WebViewerInput.js,TwinPlay.WebViewerInput.js",
     "/resource:$src\WanRoom.js,TwinPlay.WanRoom.js") + $references + $sources.FullName
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }

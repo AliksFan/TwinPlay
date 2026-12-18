@@ -102,7 +102,6 @@ namespace TwinPlay
         public async void Show()
         {
             window.Show();
-            Find<Button>("PreviewEarlier").Focus();
             var waiting = hostStatus.Text;
             await Task.Delay(8000);
             if (!closed && reference == null && hostStatus.Text == waiting)
@@ -231,8 +230,9 @@ namespace TwinPlay
                     double target = reference.RoomPosition + OffsetAt(index);
                     if (IsOutside(target, preview.Duration))
                     {
-                        empty[index].Text = "";
-                        buttons[index].ToolTip = "超出我的视频范围";
+                        var boundary = BoundaryLabel(target, preview.Duration);
+                        empty[index].Text = boundary;
+                        buttons[index].ToolTip = boundary;
                         continue;
                     }
                     inRange++;
@@ -249,8 +249,8 @@ namespace TwinPlay
                         bool outside = IsOutside(target, preview.Duration);
                         if (outside)
                             inRange--;
-                        empty[index].Text = outside ? "" : "无画面";
-                        buttons[index].ToolTip = outside ? "超出我的视频范围" : "无法读取该时刻";
+                        empty[index].Text = outside ? BoundaryLabel(target, preview.Duration) : "无画面";
+                        buttons[index].ToolTip = outside ? empty[index].Text : "无法读取该时刻";
                         continue;
                     }
                     var actualOffset = Math.Round(sample.Position - reference.RoomPosition, 3);
@@ -271,8 +271,7 @@ namespace TwinPlay
                     return;
                 for (int index = 0; index < Count; index++)
                     if (frames[index] == null)
-                        empty[index].Text = IsOutside(reference.RoomPosition + OffsetAt(index), preview == null ? Media.Duration : preview.Duration)
-                            ? "" : "无画面";
+                        empty[index].Text = BoundaryLabel(reference.RoomPosition + OffsetAt(index), PreviewDuration) ?? "无画面";
                 SetStatus(progress, error is InvalidOperationException ? error.Message : "无法读取我的视频画面。");
                 RoomLog.Write("GUEST_ALIGNMENT_PREVIEW_FAILED id=" + Request.Id.ToString("N") + " " +
                     error.GetType().Name + " " + error.Message);
@@ -289,8 +288,17 @@ namespace TwinPlay
 
         private static bool IsOutside(double target, double duration)
         {
-            return !PlaybackState.IsValidPosition(target) || duration > 0 && target >= duration;
+            return BoundaryLabel(target, duration) != null;
         }
+
+        private static string BoundaryLabel(double target, double duration)
+        {
+            if (target < 0)
+                return "片头前";
+            return !PlaybackState.IsValidPosition(target) || duration > 0 && target >= duration ? "片尾后" : null;
+        }
+
+        private double PreviewDuration { get { return preview == null ? Media.Duration : preview.Duration; } }
 
         private void UpdateLabels()
         {
@@ -301,10 +309,9 @@ namespace TwinPlay
                 buttons[index].ToolTip = null;
                 if (reference != null)
                 {
-                    bool outside = IsOutside(reference.RoomPosition + OffsetAt(index), preview == null ? Media.Duration : preview.Duration);
-                    empty[index].Text = outside ? "" : "读取中";
-                    if (outside)
-                        buttons[index].ToolTip = "超出我的视频范围";
+                    var boundary = BoundaryLabel(reference.RoomPosition + OffsetAt(index), PreviewDuration);
+                    empty[index].Text = boundary ?? "读取中";
+                    buttons[index].ToolTip = boundary;
                 }
                 else
                     empty[index].Text = "";
@@ -336,7 +343,16 @@ namespace TwinPlay
             var frame = frames[Radius];
             previewImage.Source = frame == null ? null : frame.Picture;
             previewCaption.Text = frame == null ? "我的画面" : "我的画面 · 片内 " + Clock(frame.Position);
-            trial.Text = "试调偏移 " + RoomPlayer.SignedOffset(frame == null ? center : frame.Offset) + " 秒";
+            var offset = frame == null ? center : frame.Offset;
+            if (reference == null)
+                trial.Text = "等待房主参照 · 仅自己";
+            else
+            {
+                var target = frame == null ? reference.RoomPosition + offset : frame.Position;
+                trial.Text = "房主 " + Clock(reference.RoomPosition, compact: true) + " → 我 " +
+                    (BoundaryLabel(target, PreviewDuration) ?? Clock(target, compact: true)) + "（" +
+                    RoomPlayer.SignedOffset(offset) + " 秒）· 仅自己";
+            }
             apply.IsEnabled = frame != null && Math.Abs(frame.Offset) <= RoomPlayer.MaxPersonalOffset;
         }
 
@@ -371,12 +387,13 @@ namespace TwinPlay
             }
         }
 
-        private static string Clock(double seconds)
+        private static string Clock(double seconds, bool compact = false)
         {
             var rounded = TimeSpan.FromSeconds(seconds);
-            return rounded.TotalHours >= 1
-                ? ((long)rounded.TotalHours).ToString(CultureInfo.InvariantCulture) + rounded.ToString(@"\:mm\:ss\.fff")
-                : rounded.ToString(@"mm\:ss\.fff");
+            var time = (rounded.TotalHours >= 1 ? ((long)rounded.TotalHours).ToString(CultureInfo.InvariantCulture) + ":" : "") +
+                rounded.ToString(@"mm\:ss", CultureInfo.InvariantCulture);
+            return compact && rounded.Milliseconds == 0 ? time :
+                time + "." + rounded.Milliseconds.ToString("000", CultureInfo.InvariantCulture);
         }
 
         private sealed class PreviewFrame

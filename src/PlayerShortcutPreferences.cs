@@ -9,7 +9,7 @@ namespace TwinPlay
     internal enum PlayerShortcut
     {
         ShortNext, PlayPause, SeekBack, SeekForward, SkipIntro, Fullscreen,
-        PreviousEpisode, NextEpisode, Mute, VolumeDown, VolumeUp, Chat
+        PreviousEpisode, NextEpisode, Mute, VolumeDown, VolumeUp, Chat, ShortPrevious
     }
 
     internal sealed class PlayerShortcutPreferences
@@ -32,6 +32,7 @@ namespace TwinPlay
 
         public static readonly Command[] Commands =
         {
+            new Command(PlayerShortcut.ShortPrevious, "短视频上一条", "短视频", Key.Up, Key.PageUp),
             new Command(PlayerShortcut.ShortNext, "短视频下一条", "短视频", Key.Down, Key.PageDown),
             new Command(PlayerShortcut.PlayPause, "播放 / 暂停", "播放", Key.Space),
             new Command(PlayerShortcut.SeekBack, "后退 5 秒", "播放", Key.Left),
@@ -70,6 +71,16 @@ namespace TwinPlay
 
         public bool TrySet(PlayerShortcut action, int slot, Key key, out string error)
         {
+            return Save(action, slot, key, out error);
+        }
+
+        public bool TryReset(Command command, out string error)
+        {
+            return Save(command.Action, null, Key.None, out error);
+        }
+
+        private bool Save(PlayerShortcut action, int? slot, Key key, out string error)
+        {
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
@@ -78,15 +89,22 @@ namespace TwinPlay
                 using (File.Open(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                 {
                     var latest = Read();
-                    var conflict = key == Key.None ? null : Commands.FirstOrDefault(command =>
-                        (command.Action != action || slot != 0) && latest[(int)command.Action, 0] == key ||
-                        (command.Action != action || slot != 1) && latest[(int)command.Action, 1] == key);
-                    if (conflict != null)
+                    var defaults = Commands.First(item => item.Action == action);
+                    int firstSlot = slot.GetValueOrDefault();
+                    int lastSlot = slot ?? 1;
+                    for (int index = firstSlot; index <= lastSlot; index++)
                     {
-                        error = DisplayKey(key) + " 已用于「" + conflict.Label + "」，请换一个键。";
-                        return false;
+                        var proposed = slot.HasValue ? key : index == 0 ? defaults.First : defaults.Second;
+                        var conflict = proposed == Key.None ? null : Commands.FirstOrDefault(item =>
+                            (item.Action != action || slot == 1) && latest[(int)item.Action, 0] == proposed ||
+                            (item.Action != action || slot == 0) && latest[(int)item.Action, 1] == proposed);
+                        if (conflict != null)
+                        {
+                            error = DisplayKey(proposed) + " 已用于「" + conflict.Label + "」，请先调整冲突的键位。";
+                            return false;
+                        }
+                        latest[(int)action, index] = proposed;
                     }
-                    latest[(int)action, slot] = key;
                     File.WriteAllLines(temporary, Commands.Select(command => command.Action + "=" +
                         latest[(int)command.Action, 0] + "," + latest[(int)command.Action, 1]));
                     if (File.Exists(path))
@@ -117,6 +135,7 @@ namespace TwinPlay
             try { lines = File.ReadAllLines(path); }
             catch (FileNotFoundException) { return result; }
             catch (DirectoryNotFoundException) { return result; }
+            var configured = new HashSet<PlayerShortcut>();
             foreach (var line in lines)
             {
                 int separator = line.IndexOf('=');
@@ -131,10 +150,11 @@ namespace TwinPlay
                 {
                     result[(int)action, 0] = first;
                     result[(int)action, 1] = second;
+                    configured.Add(action);
                 }
             }
             var used = new HashSet<Key>();
-            foreach (var command in Commands)
+            foreach (var command in Commands.OrderByDescending(command => configured.Contains(command.Action)))
                 for (int slot = 0; slot < 2; slot++)
                 {
                     var key = result[(int)command.Action, slot];
@@ -183,9 +203,17 @@ namespace TwinPlay
                 case Key.Up: return "↑";
                 case Key.Left: return "←";
                 case Key.Right: return "→";
+                case Key.Multiply: return "小键盘 ×";
+                case Key.Add: return "小键盘 +";
+                case Key.Separator: return "小键盘 ,";
+                case Key.Subtract: return "小键盘 −";
+                case Key.Decimal: return "小键盘 .";
+                case Key.Divide: return "小键盘 ÷";
             }
             if (key >= Key.D0 && key <= Key.D9)
                 return ((int)(key - Key.D0)).ToString();
+            if (key >= Key.NumPad0 && key <= Key.NumPad9)
+                return "小键盘 " + (int)(key - Key.NumPad0);
             return new KeyConverter().ConvertToString(key);
         }
     }

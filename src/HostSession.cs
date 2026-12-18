@@ -34,6 +34,7 @@ namespace TwinPlay
         private RoomViewingState publishedViewing;
         private ShortReservations publishedShortReservations;
         private readonly Action<HostSession, ShortReservations> shortReservationsChanged;
+        private readonly Action<HostSession, PlaybackHealthSnapshot> memberPlaybackChanged;
         private bool ended;
 
         public HostSession(IPAddress address, Guid id, string name, EpisodePlaylist initialEpisodes, PlaybackState initialPlayback,
@@ -41,7 +42,8 @@ namespace TwinPlay
             Action<HostSession, PlaybackState> playbackChanged, Action<HostSession, MemberLatency[]> latenciesChanged,
             Action<HostSession, AlignmentJob> alignmentRequested, RelayHostTransport relay = null, DirectRoomHost direct = null,
             Action<HostSession, RoomChatEntry> chatReceived = null, RoomSettings settings = null,
-            EpisodePlaylist cinemaSeed = null, Action<HostSession, ShortReservations> shortReservationsChanged = null)
+            EpisodePlaylist cinemaSeed = null, Action<HostSession, ShortReservations> shortReservationsChanged = null,
+            Action<HostSession, PlaybackHealthSnapshot> memberPlaybackChanged = null, Room inheritedViewing = null)
         {
             this.changed = changed;
             this.playbackChanged = playbackChanged;
@@ -49,10 +51,11 @@ namespace TwinPlay
             this.alignmentRequested = alignmentRequested;
             this.chatReceived = chatReceived;
             this.shortReservationsChanged = shortReservationsChanged;
+            this.memberPlaybackChanged = memberPlaybackChanged;
             chatMembers.Add(id, new ChatMember(name, 0));
             this.relay = relay;
             this.direct = direct;
-            room = new Room(id, name, initialEpisodes, initialPlayback, settings, cinemaSeed);
+            room = inheritedViewing ?? new Room(id, name, initialEpisodes, initialPlayback, settings, cinemaSeed);
             publishedViewing = room.Playback.Viewing;
             if (relay == null)
             {
@@ -67,6 +70,7 @@ namespace TwinPlay
             heartbeat = new Timer(SendHeartbeats, null, Network.HeartbeatInterval, Network.HeartbeatInterval);
             changed(this, MembersWithPaths());
             playbackChanged(this, room.Playback);
+            PublishShortReservations();
             if (listener != null)
                 Network.StartWorker(Accept);
             if (direct != null)
@@ -277,6 +281,7 @@ namespace TwinPlay
                     PublishRoster();
                     if (room.Playback != before)
                         PublishPlayback(PlaybackSnapshot(), "availability");
+                    PublishMemberPlayback(PlaybackState.Now);
                 }
             }
         }
@@ -325,9 +330,15 @@ namespace TwinPlay
             if (publishedShortReservations == snapshot)
                 return;
             publishedShortReservations = snapshot;
-            byte[] packet = null;
+            byte[] packet = null, withRecent = null, withHistoryPosition = null, withLookahead = null;
             foreach (var peer in guests.Values)
-                if (peer.ShortReservationsSupported)
+                if (peer.ShortLookaheadSupported)
+                    peer.Queue(withLookahead ?? (withLookahead = snapshot.Encode(true, true, true)));
+                else if (peer.ShortHistoryPositionSupported)
+                    peer.Queue(withHistoryPosition ?? (withHistoryPosition = snapshot.Encode(true, true)));
+                else if (peer.ShortRecentSupported)
+                    peer.Queue(withRecent ?? (withRecent = snapshot.Encode(includeRecent: true)));
+                else if (peer.ShortReservationsSupported)
                     peer.Queue(packet ?? (packet = snapshot.Encode()));
             if (shortReservationsChanged != null)
                 shortReservationsChanged(this, snapshot);
@@ -355,9 +366,35 @@ namespace TwinPlay
                     peer.Queue(latencyPacket);
                     peer.QueuePing(now, ping);
                 }
+                PublishMemberPlayback(now);
                 RoomLog.Write("HOST_SYNC " + state);
                 latenciesChanged(this, latencies);
             }
+        }
+
+        public void ReportLocalPlayback(PlaybackHealthKey key, PlaybackHealth health)
+        {
+            lock (gate)
+                if (!ended)
+                    ReceiveMemberPlayback(room.HostId, key, health);
+        }
+
+        private void ReceiveMemberPlayback(Guid id, PlaybackHealthKey key, PlaybackHealth health)
+        {
+            var now = PlaybackState.Now;
+            if (room.ReportPlaybackHealth(id, key, health, now))
+                PublishMemberPlayback(now);
+        }
+
+        private void PublishMemberPlayback(double now)
+        {
+            var snapshot = room.GetPlaybackHealth(now);
+            byte[] packet = null;
+            foreach (var peer in guests.Values)
+                if (peer.MemberPlaybackSupported)
+                    peer.QueuePlaybackHealth(packet ?? (packet = snapshot.Encode(now)));
+            if (memberPlaybackChanged != null)
+                memberPlaybackChanged(this, snapshot);
         }
 
         private void ExpireMembers(double now)
@@ -438,53 +475,75 @@ namespace TwinPlay
             }
         }
 
+        public ShortResult MoveShortHistory(long selection, bool forward, long revision, Guid token = default(Guid))
+        {
+            lock (gate)
+                return MoveShortHistory(room.HostId, selection, forward, revision, token);
+        }
+
+        private ShortResult MoveShortHistory(Guid member, long selection, bool forward, long revision, Guid token)
+        {
+            var result = ended ? ShortResult.Unavailable : room.MoveShortHistory(member, selection, forward, revision, token);
+            if (result == ShortResult.Applied)
+                PublishPlayback(PlaybackSnapshot(), forward ? "short history forward" : "short history back");
+            return result;
+        }
+
         public ShortResult PublishShortWork(long selection, ShortWork work, Guid automaticRequestId = default(Guid))
+        {
+            return PublishShortWork(selection, work, automaticRequestId, null);
+        }
+
+        public ShortResult PublishShortWork(long selection, ShortWork work, Guid automaticRequestId, long? revision, Guid token = default(Guid))
         {
             if (work == null)
                 throw new ArgumentNullException("work");
             lock (gate)
-                return ApplyShortRequest(room.HostId, selection, work, automaticRequestId);
+                return ApplyShortRequest(room.HostId, selection, work, automaticRequestId, revision, excludeRecent: revision.HasValue, token: token);
         }
 
-        public ShortResult FailShortAdvance(long selection, Guid requestId)
+        public ShortResult FailShortAdvance(long selection, Guid requestId, long? revision = null)
         {
             lock (gate)
-                return ApplyShortRequest(room.HostId, selection, null, requestId);
+                return ApplyShortRequest(room.HostId, selection, null, requestId, revision);
         }
 
-        public void ReserveShortWork(long selection, Guid token, ShortWork work)
+        public void ReserveShortWork(long selection, Guid token, ShortWork work, bool excludeRecent = false, ShortWork[] additional = null)
         {
             lock (gate)
-                SetShortReservation(room.HostId, selection, token, work);
+                SetShortReservation(room.HostId, selection, token, work, excludeRecent, additional);
         }
 
-        private void SetShortReservation(Guid member, long selection, Guid token, ShortWork work)
+        private void SetShortReservation(Guid member, long selection, Guid token, ShortWork work, bool excludeRecent, ShortWork[] additional)
         {
-            if (!ended && room.SetShortReservation(member, selection, token, work))
+            if (!ended && room.SetShortReservation(member, selection, token, work, excludeRecent, additional))
                 PublishShortReservations();
         }
 
-        public ShortResult UseShortReservation(long selection, Guid token, Guid request)
+        public ShortResult UseShortReservation(long selection, Guid token, Guid request, long? revision = null, Guid requestToken = default(Guid))
         {
             lock (gate)
-                return UseShortReservation(room.HostId, selection, token, request);
+                return UseShortReservation(room.HostId, selection, token, request, revision, excludeRecent: revision.HasValue, requestToken: requestToken);
         }
 
-        private ShortResult UseShortReservation(Guid member, long selection, Guid token, Guid request)
+        private ShortResult UseShortReservation(Guid member, long selection, Guid token, Guid request, long? revision, bool excludeRecent, Guid requestToken)
         {
-            var result = ended ? ShortResult.Unavailable : room.UseShortReservation(member, selection, token, request);
-            if (result == ShortResult.Applied)
+            var before = room.Playback;
+            var result = ended ? ShortResult.Unavailable : room.UseShortReservation(member, selection, token, request, revision, excludeRecent, requestToken);
+            if (room.Playback != before)
                 PublishPlayback(PlaybackSnapshot(), "short work reserved");
             return result;
         }
 
-        private ShortResult ApplyShortRequest(Guid id, long selection, ShortWork work, Guid request)
+        private ShortResult ApplyShortRequest(Guid id, long selection, ShortWork work, Guid request, long? revision,
+            bool excludeRecent = false, Guid token = default(Guid))
         {
             if (ended)
                 return ShortResult.Unavailable;
-            var result = work == null ? room.FailShortAdvance(id, selection, request) :
-                room.PublishShortWork(id, selection, work, request);
-            if (result == ShortResult.Applied)
+            var before = room.Playback;
+            var result = work == null ? room.FailShortAdvance(id, selection, request, revision) :
+                room.PublishShortWork(id, selection, work, request, revision, excludeRecent, token);
+            if (room.Playback != before)
                 PublishPlayback(PlaybackSnapshot(), work == null ? "short feed unavailable" : "short work");
             return result;
         }
@@ -627,9 +686,13 @@ namespace TwinPlay
         {
             bool changedViewing = publishedViewing != state.Viewing;
             var packet = Wire.Playback(state, includeViewing: changedViewing);
+            var undoPacket = changedViewing && state.Viewing != null && state.Viewing.Mode == RoomMode.Cinema &&
+                state.Viewing.Cinema.RestoredLocalBindings != null && guests.Values.Any(peer => peer.CinemaUndoSupported)
+                ? Wire.Playback(state, includeCinemaUndo: true) : null;
             publishedViewing = state.Viewing;
             foreach (var peer in guests.Values)
-                peer.Queue(peer == admittedPeer && !changedViewing ? Wire.Playback(state) : packet);
+                peer.Queue(undoPacket != null && peer.CinemaUndoSupported ? undoPacket :
+                    peer == admittedPeer && !changedViewing ? Wire.Playback(state) : packet);
             if (alignmentSource != null && !alignmentSource.Matches(state))
             {
                 alignmentSource = null;
@@ -846,6 +909,12 @@ namespace TwinPlay
             public bool HasWan { get; private set; }
             public bool HasRouteStatus { get; private set; }
             public bool ShortReservationsSupported { get; private set; }
+            public bool ShortRecentSupported { get; private set; }
+            public bool ShortLookaheadSupported { get; private set; }
+            private bool ShortHistorySupported { get; set; }
+            public bool ShortHistoryPositionSupported { get; private set; }
+            public bool MemberPlaybackSupported { get; private set; }
+            public bool CinemaUndoSupported { get; private set; }
             public bool UpgradeProbed { get; private set; }
             public bool Resumable { get { return secureDirect || client == null; } }
             public readonly ManualResetEventSlim WriterDone = new ManualResetEventSlim();
@@ -869,10 +938,24 @@ namespace TwinPlay
                 Endpoint = endpoint;
             }
 
+            private void ReplyShortResult(Guid token, ShortResult result)
+            {
+                Queue(Wire.Encode(Message.ShortResult, output =>
+                {
+                    output.Write(token.ToByteArray());
+                    output.Write((byte)result);
+                }));
+            }
+
             public void Queue(byte[] packet)
             {
                 if (!outgoing.QueueControl(packet))
                     Cancel();
+            }
+
+            public void QueuePlaybackHealth(byte[] packet)
+            {
+                outgoing.QueuePlaybackHealth(packet);
             }
 
             public PathUpgrade TakeUpgrade()
@@ -1182,6 +1265,16 @@ namespace TwinPlay
                                 }
                                 continue;
                             }
+                            if (message == Message.MemberPlaybackReport && MemberPlaybackSupported)
+                            {
+                                var key = PlaybackHealthKey.Read(input);
+                                var health = PlaybackHealthSnapshot.ReadHealth(input);
+                                Wire.RequireEnd(input);
+                                lock (host.gate)
+                                    if (host.IsCurrent(this))
+                                        host.ReceiveMemberPlayback(Id, key, health);
+                                continue;
+                            }
                             if (message == Message.PlaybackRequest)
                             {
                                 double value;
@@ -1203,8 +1296,9 @@ namespace TwinPlay
                                 {
                                     if (!host.IsCurrent(this))
                                         continue;
-                                    long assignedEntryId;
-                                    var result = host.EditCinema(Id, command, out assignedEntryId);
+                                    long assignedEntryId = 0;
+                                    var result = command.Action == CinemaAction.UndoLayout && !CinemaUndoSupported
+                                        ? CinemaResult.Unavailable : host.EditCinema(Id, command, out assignedEntryId);
                                     Queue(Wire.Encode(Message.CinemaEdited, output =>
                                     {
                                         output.Write(token.ToByteArray());
@@ -1219,12 +1313,28 @@ namespace TwinPlay
                                 long selection = Wire.ReadSequence(input);
                                 var token = Wire.ReadId(input);
                                 var work = input.ReadBoolean() ? ShortWork.Read(input) : null;
+                                var extra = ShortLookaheadSupported && input.BaseStream.Position < input.BaseStream.Length
+                                    ? ShortReservations.ReadWorks(input, work == null ? 0 : ShortReservations.AdditionalLimit) : null;
                                 Wire.RequireEnd(input);
                                 if (token == Guid.Empty)
                                     throw new InvalidDataException("Invalid short reservation token.");
                                 lock (host.gate)
                                     if (host.IsCurrent(this))
-                                        host.SetShortReservation(Id, selection, token, work);
+                                        host.SetShortReservation(Id, selection, token, work, ShortRecentSupported, extra);
+                                continue;
+                            }
+                            if (message == Message.ShortNavigate && ShortHistorySupported)
+                            {
+                                var token = Wire.ReadId(input);
+                                long selection = Wire.ReadSequence(input);
+                                bool forward = input.ReadBoolean();
+                                long revision = Wire.ReadSequence(input);
+                                Wire.RequireEnd(input);
+                                if (token == Guid.Empty)
+                                    throw new InvalidDataException("Invalid short-history request token.");
+                                lock (host.gate)
+                                    if (host.IsCurrent(this))
+                                        ReplyShortResult(token, host.MoveShortHistory(Id, selection, forward, revision, token));
                                 continue;
                             }
                             if (message == Message.ShortPublish || message == Message.ShortFailed ||
@@ -1235,6 +1345,9 @@ namespace TwinPlay
                                 var request = Wire.ReadId(input);
                                 var work = message == Message.ShortPublish ? ShortWork.Read(input) : null;
                                 var reservation = message == Message.ShortUseReservation ? Wire.ReadId(input) : Guid.Empty;
+                                // A request already queued during capability discovery can still use the original layout.
+                                long? revision = ShortHistorySupported && input.BaseStream.Position < input.BaseStream.Length
+                                    ? (long?)Wire.ReadSequence(input) : null;
                                 Wire.RequireEnd(input);
                                 if (token == Guid.Empty || message == Message.ShortUseReservation && reservation == Guid.Empty)
                                     throw new InvalidDataException("Invalid short-video request token.");
@@ -1242,13 +1355,10 @@ namespace TwinPlay
                                 {
                                     if (!host.IsCurrent(this))
                                         continue;
-                                    var result = reservation == Guid.Empty ? host.ApplyShortRequest(Id, selection, work, request) :
-                                        host.UseShortReservation(Id, selection, reservation, request);
-                                    Queue(Wire.Encode(Message.ShortResult, output =>
-                                    {
-                                        output.Write(token.ToByteArray());
-                                        output.Write((byte)result);
-                                    }));
+                                    var result = reservation == Guid.Empty ?
+                                        host.ApplyShortRequest(Id, selection, work, request, revision, ShortRecentSupported, token) :
+                                        host.UseShortReservation(Id, selection, reservation, request, revision, ShortRecentSupported, token);
+                                    ReplyShortResult(token, result);
                                 }
                                 continue;
                             }
@@ -1312,6 +1422,18 @@ namespace TwinPlay
                                             HasRouteStatus = true;
                                         if (sent == Wire.ShortReservationProbe)
                                             ShortReservationsSupported = true;
+                                        if (sent == Wire.MemberPlaybackProbe)
+                                            MemberPlaybackSupported = true;
+                                        if (sent == Wire.ShortHistoryProbe)
+                                            ShortHistorySupported = true;
+                                        if (sent == Wire.ShortRecentProbe && ShortReservationsSupported)
+                                            ShortRecentSupported = true;
+                                        if (sent == Wire.ShortHistoryPositionProbe && ShortRecentSupported)
+                                            ShortHistoryPositionSupported = true;
+                                        if (sent == Wire.ShortLookaheadProbe && ShortHistoryPositionSupported)
+                                            ShortLookaheadSupported = true;
+                                        if (sent == Wire.CinemaUndoProbe)
+                                            CinemaUndoSupported = true;
                                         Queue(Wire.Encode(Message.ClockReply, output =>
                                         {
                                             output.Write(sent);
@@ -1319,10 +1441,23 @@ namespace TwinPlay
                                                 ? RoomChatEntry.CapabilityReply : sent == Wire.UpgradeProbe && UpgradeProbed
                                                     ? Wire.UpgradeCapability : sent == Wire.RouteStatusProbe && HasRouteStatus
                                                         ? Wire.RouteStatusCapability : sent == Wire.ShortReservationProbe
-                                                            ? Wire.ShortReservationCapability : PlaybackState.Now);
+                                                            ? Wire.ShortReservationCapability : sent == Wire.MemberPlaybackProbe
+                                                                ? Wire.MemberPlaybackCapability : sent == Wire.ShortHistoryProbe
+                                                                    ? Wire.ShortHistoryCapability : sent == Wire.ShortRecentProbe && ShortRecentSupported
+                                                                        ? Wire.ShortRecentCapability : sent == Wire.ShortHistoryPositionProbe && ShortHistoryPositionSupported
+                                                                            ? Wire.ShortHistoryPositionCapability : sent == Wire.CinemaUndoProbe
+                                                                                ? Wire.CinemaUndoCapability : sent == Wire.ShortLookaheadProbe && ShortLookaheadSupported
+                                                                                    ? Wire.ShortLookaheadCapability : PlaybackState.Now);
                                         }));
-                                        if (sent == Wire.ShortReservationProbe)
-                                            Queue(host.room.GetShortReservations().Encode());
+                                        if (sent == Wire.MemberPlaybackProbe)
+                                        {
+                                            var now = PlaybackState.Now;
+                                            QueuePlaybackHealth(host.room.GetPlaybackHealth(now).Encode(now));
+                                        }
+                                        if (sent == Wire.ShortReservationProbe || sent == Wire.ShortRecentProbe && ShortRecentSupported ||
+                                            sent == Wire.ShortHistoryPositionProbe && ShortHistoryPositionSupported ||
+                                            sent == Wire.ShortLookaheadProbe && ShortLookaheadSupported)
+                                            Queue(host.room.GetShortReservations().Encode(ShortRecentSupported, ShortHistoryPositionSupported, ShortLookaheadSupported));
                                         if (sent == Wire.RouteStatusProbe && HasRouteStatus)
                                             Queue(Wire.Roster(host.MembersWithPaths(), withPath: true, withWan: true,
                                                 withRouteStatus: true));
