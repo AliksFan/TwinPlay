@@ -64,6 +64,7 @@ namespace TwinPlay
 
             if (solo.SetMode(mode, seed, restoreFree))
             {
+                player.CompleteGuide(GuideTopic.Mode);
                 Get<Button>("RestartSoloEpisode").Visibility = Visibility.Collapsed;
                 RoomLog.Write("SOLO_MODE " + mode + " " + solo.Playback);
                 SetPlaybackState(solo.Playback);

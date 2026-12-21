@@ -40,6 +40,7 @@ namespace TwinPlay
             public readonly long Selection;
             public readonly long Revision;
             public readonly Guid Automatic;
+            public readonly bool StartedWithWork;
             public Guid SendToken;
             public ShortPick Pick;
             public ShortSource[] Skipped;
@@ -49,11 +50,12 @@ namespace TwinPlay
             public TaskCompletionSource<bool> Result;
             public TaskCompletionSource<bool> SourcesChanged = NewShortSignal();
 
-            public ShortFlight(long selection, long revision, Guid automatic)
+            public ShortFlight(long selection, long revision, Guid automatic, bool startedWithWork)
             {
                 Selection = selection;
                 Revision = revision;
                 Automatic = automatic;
+                StartedWithWork = startedWithWork;
             }
         }
 
@@ -402,7 +404,7 @@ namespace TwinPlay
 
         private void StartManualShortFlight(long? revision = null)
         {
-            if (!CanLeadShort || shortFlight != null || ShortAcceptancePending)
+            if (!CanLeadShort || shortFlight != null || ShortAcceptancePending || !RequireWebView())
                 return;
             if (AvailableShortSources().Length == 0)
             {
@@ -417,7 +419,7 @@ namespace TwinPlay
         private void ConsiderAutomaticShort()
         {
             if (!CanLeadShort || shortFlight != null || ShortAcceptancePending || shortInputs.Count != 0 ||
-                shortNavigation != Guid.Empty || AwaitingShortRecent)
+                shortNavigation != Guid.Empty || AwaitingShortRecent || !webViewRuntime.State.CanUseWebView)
                 return;
             var active = ActiveShort;
             if (active.EndStatus != ShortEndStatus.AwaitingWork || active.LastManualLeaderId != ShortSelf ||
@@ -429,7 +431,7 @@ namespace TwinPlay
 
         private async void StartShortFlight(Guid automatic, long? revision = null)
         {
-            var flight = new ShortFlight(ActiveShort.Selection, revision ?? playback.Revision, automatic);
+            var flight = new ShortFlight(ActiveShort.Selection, revision ?? playback.Revision, automatic, ActiveShort.Work != null);
             shortFlight = flight;
             SetShortSourceNotice(null);
             UpdateShortControls();
@@ -547,6 +549,8 @@ namespace TwinPlay
                 if (result == ShortResult.Stale || result == ShortResult.Forbidden)
                     DiscardShortInputsBefore(shortNavigationSelection + 1);
                 UpdateShortControls();
+                if (shortNavigationApplied && shortNavigationForward)
+                    player.CompleteGuide(GuideTopic.ShortNext);
                 CompleteShortNavigation(result, shortNavigationForward, shortNavigationSelection, shortNavigationRevision);
                 ScheduleShortInputs();
                 ConsiderAutomaticShort();
@@ -558,6 +562,8 @@ namespace TwinPlay
             if (result == ShortResult.Applied && !flight.ReceivedApplied)
             {
                 flight.ReceivedApplied = true;
+                if (flight.Automatic == Guid.Empty && flight.Pick != null && flight.StartedWithWork)
+                    player.CompleteGuide(GuideTopic.ShortNext);
                 CommitShortPick(flight);
                 if (flight.Pick != null && !flight.Pick.Invalidated && ActiveShort != null &&
                     (ActiveShort.Selection == flight.Selection || ActiveShort.Work != null && ActiveShort.Work.Url == flight.Pick.Work.Url))

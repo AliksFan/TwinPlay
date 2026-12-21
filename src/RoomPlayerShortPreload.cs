@@ -241,6 +241,8 @@ namespace TwinPlay
 
         private async void PumpShortPreloads()
         {
+            if (!WebViewRuntime.Current.State.CanUseWebView)
+                return;
             bool startup = CanPumpStartupShort;
             bool speculative = !CanBeginShortPreload && !startup;
             if (speculative ? !CanPrimeNextShort || loadingShortPreloads.Count != 0 : loadingShortPreloads.Count >= 2)

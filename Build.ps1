@@ -1,7 +1,10 @@
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.3.0'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist\TwinPlay-0.4.0'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'TwinPlayBuild\LibVLCSharp'),
-    [string]$DependencyManifest
+    [string]$DependencyManifest,
+    [switch]$PublicDependencyManifest,
+    [string]$DefaultRelayConfiguration,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +19,37 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw 'The .NET Framework 4.8 compiler is required.' }
 
+$defaultRelay = @()
+if ($DefaultRelayConfiguration) {
+    $values = @{}
+    foreach ($line in Get-Content -LiteralPath $DefaultRelayConfiguration -Encoding UTF8) {
+        $entry = $line.Trim()
+        if (!$entry -or $entry.StartsWith('#')) { continue }
+        $parts = $entry -split '=', 2
+        $key = $parts[0].Trim().ToLowerInvariant()
+        if ($parts.Count -ne 2 -or $key -notin 'host','port','cert-sha256' -or $values.ContainsKey($key)) {
+            throw 'The built-in relay input must contain only recognized, unique client settings.'
+        }
+        $values[$key] = $parts[1].Trim()
+    }
+    if ([Uri]::CheckHostName([string]$values['host']) -eq [UriHostNameType]::Unknown) {
+        throw 'The built-in relay host is missing or invalid.'
+    }
+    $defaultRelay += 'host=' + $values['host']
+    if ($values.ContainsKey('port')) {
+        $port = 0
+        if (![int]::TryParse($values['port'], [Globalization.NumberStyles]::None,
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            throw 'The built-in relay port is invalid.'
+        }
+        $defaultRelay += "port=$port"
+    }
+    if ($values.ContainsKey('cert-sha256')) {
+        if ($values['cert-sha256'] -cnotmatch '\A[0-9A-Fa-f]{64}\z') { throw 'The built-in relay certificate pin is invalid.' }
+        $defaultRelay += 'cert-sha256=' + $values['cert-sha256'].ToUpperInvariant()
+    }
+}
+
 $output = Join-Path (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName 'TwinPlay.exe'
 $destination = Split-Path -Parent $output
 $notices = (New-Item -ItemType Directory -Path (Join-Path $destination 'licenses') -Force).FullName
@@ -27,6 +61,7 @@ function Get-VerifiedFile([string]$Name, [string]$Url, [string]$Sha256) {
     if ((Test-Path -LiteralPath $file) -and (Get-FileHash -LiteralPath $file).Hash -eq $Sha256) {
         return $file
     }
+    if ($Offline) { throw "Verified cached dependency required: $Name" }
     $download = "$file.$PID.download"
     try {
         & curl.exe --fail --location --silent --show-error --max-filesize 12000000 --max-time 120 --output $download $Url
@@ -116,13 +151,26 @@ $arguments = @('/nologo', '/utf8output', '/codepage:65001', '/optimize+', '/targ
     "/resource:$src\WorkSocial.js,TwinPlay.WorkSocial.js",
     "/resource:$src\WebViewerInput.js,TwinPlay.WebViewerInput.js",
     "/resource:$src\WanRoom.js,TwinPlay.WanRoom.js") + $references + $sources.FullName
-& $compiler @arguments
-if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }
+$resource = $null
+try {
+    if ($defaultRelay.Count) {
+        $resource = Join-Path $destination ('.relay-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        [IO.File]::WriteAllLines($resource, [string[]]$defaultRelay, [Text.UTF8Encoding]::new($false))
+        $arguments += "/resource:$resource,TwinPlay.DefaultRelay,private"
+    }
+    & $compiler @arguments
+    if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }
+} finally {
+    if ($resource -and (Test-Path -LiteralPath $resource)) { Remove-Item -LiteralPath $resource -Force }
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Enable-RadminHost.ps1') -Destination (Split-Path -Parent $output)
 if ($DependencyManifest) {
     @($inputs | ForEach-Object {
         $file = Get-Item -LiteralPath $_
-        [ordered]@{ path = $file.FullName; bytes = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName).Hash }
+        $record = if ($PublicDependencyManifest) { [ordered]@{ name = $file.Name } } else { [ordered]@{ path = $file.FullName } }
+        $record.bytes = $file.Length
+        $record.sha256 = (Get-FileHash -LiteralPath $file.FullName).Hash
+        $record
     }) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $DependencyManifest -Encoding UTF8
 }
 Get-Item -LiteralPath $output

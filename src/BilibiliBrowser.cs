@@ -81,6 +81,8 @@ namespace TwinPlay
 
         internal static async Task<CoreWebView2Environment> GetEnvironmentAsync()
         {
+            if (!WebViewRuntime.Current.State.CanUseWebView)
+                throw new InvalidOperationException("WebView2 runtime unavailable.");
             var pending = environment;
             if (pending == null)
             {
@@ -105,6 +107,7 @@ namespace TwinPlay
             {
                 var opened = await CoreWebView2Environment.CreateAsync(PlatformWebProfiles.BrowserExecutableFolder, profile,
                     new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required"));
+                opened.BrowserProcessExited += delegate { DiscardEnvironment(opened); };
                 RoomLog.Write("BILI_ENVIRONMENT_READY elapsedMs=" + elapsed.ElapsedMilliseconds);
                 return opened;
             }

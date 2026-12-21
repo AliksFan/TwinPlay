@@ -221,12 +221,13 @@ namespace TwinPlay
 
         private static async Task<CoreWebView2Environment> GetDedicatedEnvironmentAsync(string path)
         {
+            if (!WebViewRuntime.Current.State.CanUseWebView)
+                throw new InvalidOperationException("WebView2 runtime unavailable.");
             if (dedicatedEnvironment == null)
             {
                 path = Path.GetFullPath(path);
                 Directory.CreateDirectory(path);
-                dedicatedEnvironment = CoreWebView2Environment.CreateAsync(PlatformWebProfiles.BrowserExecutableFolder, path,
-                    new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required"));
+                dedicatedEnvironment = CreateDedicatedEnvironmentAsync(path);
             }
             var pending = dedicatedEnvironment;
             try { return await pending; }
@@ -236,6 +237,19 @@ namespace TwinPlay
                     dedicatedEnvironment = null;
                 throw;
             }
+        }
+
+        private static async Task<CoreWebView2Environment> CreateDedicatedEnvironmentAsync(string path)
+        {
+            var opened = await CoreWebView2Environment.CreateAsync(PlatformWebProfiles.BrowserExecutableFolder, path,
+                new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required"));
+            opened.BrowserProcessExited += delegate
+            {
+                if (dedicatedEnvironment != null && dedicatedEnvironment.Status == TaskStatus.RanToCompletion &&
+                    dedicatedEnvironment.Result == opened)
+                    dedicatedEnvironment = null;
+            };
+            return opened;
         }
 
         private void OnViewLoaded(object sender, RoutedEventArgs args)

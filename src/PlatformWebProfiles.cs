@@ -10,9 +10,19 @@ namespace TwinPlay
         {
             get
             {
+                var source = WebViewRuntime.Current.State.Source;
+                if (source == WebViewRuntimeSource.None)
+                    throw new WebView2RuntimeNotFoundException("没有可用的 WebView2 运行库。");
+                return source == WebViewRuntimeSource.Legacy ? LegacyBrowserExecutableFolder : null;
+            }
+        }
+
+        internal static string LegacyBrowserExecutableFolder
+        {
+            get
+            {
                 var application = Path.GetDirectoryName(typeof(PlatformWebProfiles).Assembly.Location);
-                var runtime = Path.Combine(application, "WebView2Runtime");
-                return File.Exists(Path.Combine(runtime, "msedgewebview2.exe")) ? runtime : null;
+                return Path.Combine(application, "WebView2Runtime");
             }
         }
 

@@ -14,7 +14,7 @@ Upstream: https://github.com/dotnet/maintenance-packages
 
 VLC media player 3.0.24 (Windows x64 native runtime)
 Authors: VideoLAN and contributors.
-Both TwinPlay 0.3.0 release ZIPs include the unmodified VLC native runtime
+The TwinPlay standard ZIP includes the unmodified VLC native runtime
 in libvlc/win-x64. See libvlc/win-x64/COPYING.txt for the GNU General Public
 License included with the VideoLAN distribution. Upstream terms apply to
 the individual components and plugins.
@@ -28,9 +28,7 @@ See licenses/WebView2-LICENSE.txt and licenses/WebView2-NOTICE.txt for the SDK t
 
 Microsoft Edge WebView2 Runtime (Windows x64)
 Copyright (c) Microsoft Corporation.
-The standard release uses the system's Evergreen Runtime. The portable
-release includes Microsoft Edge WebView2 Fixed Version 159.0.4402.55 in
-WebView2Runtime. Microsoft terms apply to the respective runtime.
-The Fixed Version directory includes Microsoft's
-show_third_party_software_licenses.bat and the bundled component notices.
+The standard package uses the system's Evergreen Runtime. An existing
+WebView2Runtime directory from a previously installed portable release can
+serve as a fallback. Microsoft terms apply to the runtime in use.
 Runtime distribution: https://developer.microsoft.com/microsoft-edge/webview2/

@@ -22,6 +22,49 @@ namespace TwinPlay
             roomCodeInput.TextChanged += delegate { UpdateRoomInviteChoices(); };
             DataObject.AddPastingHandler(roomCodeInput, NormalizePastedRoomCode);
             AttachRoomSetupLayout();
+            Get<Button>("HomeWatchSolo").Click += delegate { episodes.OpenEpisodePanel(); };
+            Get<Button>("HomeCreateRoom").Click += delegate { OpenRoomSetup(create: true); };
+            Get<Button>("HomeJoinRoom").Click += delegate { OpenRoomSetup(create: false); };
+            Get<Grid>("RoomSetupPanel").IsVisibleChanged += delegate
+            {
+                if (!Get<Grid>("RoomSetupPanel").IsVisible)
+                    MarkRoomSetupTarget(null, null);
+            };
+        }
+
+        private void OpenRoomSetup(bool create)
+        {
+            episodes.OpenRoomPanel(keepOpen: true);
+            var label = Get<TextBlock>(create ? "RoomNicknameLabel" : "RoomCodeLabel");
+            MarkRoomSetupTarget(label, create ? createRoom : joinRoom);
+            var editor = create ? nickname : roomCodeInput;
+            window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (editor.IsVisible)
+                    editor.BringIntoView();
+            }));
+        }
+
+        private void MarkRoomSetupTarget(TextBlock label, Button action)
+        {
+            var accent = (System.Windows.Media.Brush)window.FindResource("CinemaAccent");
+            foreach (var field in new[] { Get<TextBlock>("RoomNicknameLabel"), Get<TextBlock>("RoomCodeLabel") })
+            {
+                if (field == label)
+                    field.Foreground = accent;
+                else
+                    field.ClearValue(TextBlock.ForegroundProperty);
+            }
+            foreach (var button in new[] { createRoom, joinRoom })
+            {
+                if (button == action)
+                    button.Background = button.BorderBrush = accent;
+                else
+                {
+                    button.ClearValue(Control.BackgroundProperty);
+                    button.ClearValue(Control.BorderBrushProperty);
+                }
+            }
         }
 
         private void AttachRoomSetupLayout()

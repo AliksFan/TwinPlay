@@ -350,20 +350,23 @@ namespace TwinPlay
                             if (DirectRoomGuest.TryUpgrade(relayRoom.DirectDescriptor, token,
                                 (stream, path, timeout) => TryUpgrade(connection, stream, path, token, timeout)))
                                 return;
-                            if (wanRoom == null)
-                                wanRoom = ResolveWan(relayRoom, token);
-                            if (wanRoom != null && wanRoom.SupportsWan)
+                            if (WebViewRuntime.Current.State.CanUseWebView)
                             {
-                                var candidate = WanRoomGuest.Open(wanRoom.Invitation, token);
+                                if (wanRoom == null)
+                                    wanRoom = ResolveWan(relayRoom, token);
+                                var candidate = wanRoom != null && wanRoom.SupportsWan
+                                    ? WanRoomGuest.Open(wanRoom.Invitation, token) : null;
                                 if (candidate != null)
                                 {
                                     if (TryUpgrade(connection, candidate, RoomPath.Wan, token, UpgradeTimeout))
                                         return;
                                     candidate.Dispose();
                                 }
+                                else if (wanRoom == null || !wanRoom.SupportsWan)
+                                    RoomLog.Write("GUEST_UPGRADE_WAN_UNAVAILABLE");
                             }
                             else
-                                RoomLog.Write("GUEST_UPGRADE_WAN_UNAVAILABLE");
+                                RoomLog.Write("GUEST_UPGRADE_WAN_SKIPPED_WEBVIEW");
                             lock (connectionGate)
                             {
                                 // A disconnected round still spent a start, but never finished on ECS.

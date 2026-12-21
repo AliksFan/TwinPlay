@@ -289,7 +289,7 @@ namespace TwinPlay
                 SelectIndices(selection);
             else
                 SubmitCinemaLayout(reordered.ToArray(), selection: selection,
-                    notice: inRoom ? null : "已调整分集顺序", undoSources: inRoom ? null : CaptureCinemaSources());
+                    notice: inRoom ? null : "已调整分集顺序", undoSources: inRoom ? null : CaptureCinemaSources(), guideEdit: true);
         }
 
         private void ClearCinemaSlots(int[] selected)
@@ -304,7 +304,7 @@ namespace TwinPlay
                 cleared++;
             }
             SubmitCinemaLayout(entries, selection: selected, notice: "已设为空位 · " + cleared + " 格",
-                undoSources: CaptureCinemaSources(), clearingSlots: true);
+                undoSources: CaptureCinemaSources(), clearingSlots: true, guideEdit: true);
         }
 
         private EpisodeSource[] CaptureCinemaSources()
@@ -385,7 +385,8 @@ namespace TwinPlay
 
         private void SubmitCinemaLayout(CinemaEntry[] entries, EpisodeSource[] newSources = null,
             EpisodeLibrary.Snapshot archive = null, int[] selection = null, string notice = null,
-            EpisodeSource[] undoSources = null, bool undoing = false, bool clearingSlots = false, bool archiveBefore = false)
+            EpisodeSource[] undoSources = null, bool undoing = false, bool clearingSlots = false, bool archiveBefore = false,
+            bool guideEdit = false)
         {
             if (!InCinema || !canControl)
                 return;
@@ -416,6 +417,8 @@ namespace TwinPlay
             {
                 if (result != CinemaResult.Applied || room != roomGeneration || !InCinema)
                     return;
+                if (guideEdit)
+                    NotifyGuideEdited();
                 if (firstId != 0 && newSources != null)
                 {
                     for (int i = 0; i < newSources.Length; i++)

@@ -775,6 +775,12 @@ namespace TwinPlay
 
     internal sealed class RelayEndpoint
     {
+        internal const string DefaultResource = "TwinPlay.DefaultRelay";
+        private const string ConfigurationFile = "TwinPlay.relay.conf";
+        private static readonly object ConfigurationGate = new object();
+        private static RelayEndpoint selected;
+        private static bool useConfigurationFile;
+
         public readonly string Host;
         public readonly int Port;
         private readonly byte[] pin;
@@ -790,20 +796,59 @@ namespace TwinPlay
 
         public static RelayEndpoint Load()
         {
+            lock (ConfigurationGate)
+            {
+                if (selected == null)
+                    selected = SelectEndpoint();
+                return selected;
+            }
+        }
+
+        // A running client keeps its validated endpoint for lookups, joins and reconnects.
+        private static RelayEndpoint SelectEndpoint()
+        {
             string host = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_HOST");
             string portValue = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_PORT");
             string pinValue = Environment.GetEnvironmentVariable("TWINPLAY_RELAY_CERT_SHA256");
-            if (host == null && portValue == null && pinValue == null)
+            if (host != null || portValue != null || pinValue != null)
+                return Create(host, portValue, pinValue, "中转环境变量 TWINPLAY_RELAY_HOST");
+
+            try
             {
-                var config = ReadConfiguration();
-                config.TryGetValue("host", out host);
-                config.TryGetValue("port", out portValue);
-                config.TryGetValue("cert-sha256", out pinValue);
+                using (var reader = File.OpenText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigurationFile)))
+                {
+                    useConfigurationFile = true;
+                    return ReadConfiguration(reader, ConfigurationFile);
+                }
+            }
+            catch (FileNotFoundException)
+            {
+                if (useConfigurationFile)
+                    throw new RelayTransportException(RelayFailure.Configuration, "请恢复程序旁的 TwinPlay.relay.conf 后重试。");
+            }
+            catch (RelayTransportException) { throw; }
+            catch (Exception error)
+            {
+                if (!(error is IOException) && !(error is UnauthorizedAccessException))
+                    throw;
+                useConfigurationFile = true;
+                throw new RelayTransportException(RelayFailure.Configuration, "无法读取 TwinPlay.relay.conf。");
             }
 
+            using (var resource = typeof(RelayEndpoint).Assembly.GetManifestResourceStream(DefaultResource))
+            {
+                if (resource == null)
+                    throw new RelayTransportException(RelayFailure.Configuration, "此构建没有内置云中转。请设置中转环境变量或配置 TwinPlay.relay.conf。");
+                using (var reader = new StreamReader(resource))
+                    return ReadConfiguration(reader, "内置云中转");
+            }
+        }
+
+        private static RelayEndpoint Create(string host, string portValue, string pinValue, string source)
+        {
             host = (host ?? "").Trim();
             if (Uri.CheckHostName(host) == UriHostNameType.Unknown)
-                throw new RelayTransportException(RelayFailure.Configuration, "请在程序旁的 TwinPlay.relay.conf 中配置有效的云中转主机名。");
+                throw new RelayTransportException(RelayFailure.Configuration, "请在「" + source + "」中提供有效的云中转主机名。");
             int port = 443;
             if (portValue != null && (!int.TryParse(portValue.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
                 port < 1 || port > 65535))
@@ -811,34 +856,26 @@ namespace TwinPlay
             return new RelayEndpoint(host, port, pinValue == null ? null : ParsePin(pinValue.Trim()));
         }
 
-        private static Dictionary<string, string> ReadConfiguration()
+        private static RelayEndpoint ReadConfiguration(TextReader reader, string source)
         {
             var config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TwinPlay.relay.conf");
-            try
+            for (string line; (line = reader.ReadLine()) != null;)
             {
-                foreach (var line in File.ReadLines(path))
-                {
-                    var entry = line.Trim();
-                    if (entry.Length == 0 || entry.StartsWith("#", StringComparison.Ordinal))
-                        continue;
-                    var fields = entry.Split(new[] { '=' }, 2);
-                    var key = fields[0].Trim().ToLowerInvariant();
-                    if (fields.Length != 2 || config.ContainsKey(key) ||
-                        (key != "host" && key != "port" && key != "cert-sha256"))
-                        throw new RelayTransportException(RelayFailure.Configuration, "TwinPlay.relay.conf 的配置项无效或重复。");
-                    config.Add(key, fields[1].Trim());
-                }
+                var entry = line.Trim();
+                if (entry.Length == 0 || entry.StartsWith("#", StringComparison.Ordinal))
+                    continue;
+                var fields = entry.Split(new[] { '=' }, 2);
+                var key = fields[0].Trim().ToLowerInvariant();
+                if (fields.Length != 2 || config.ContainsKey(key) ||
+                    (key != "host" && key != "port" && key != "cert-sha256"))
+                    throw new RelayTransportException(RelayFailure.Configuration, source + "的配置项无效或重复。");
+                config.Add(key, fields[1].Trim());
             }
-            catch (FileNotFoundException) { }
-            catch (RelayTransportException) { throw; }
-            catch (Exception error)
-            {
-                if (!(error is IOException) && !(error is UnauthorizedAccessException))
-                    throw;
-                throw new RelayTransportException(RelayFailure.Configuration, "无法读取 TwinPlay.relay.conf。");
-            }
-            return config;
+            string host, port, pin;
+            config.TryGetValue("host", out host);
+            config.TryGetValue("port", out port);
+            config.TryGetValue("cert-sha256", out pin);
+            return Create(host, port, pin, source);
         }
 
         private static byte[] ParsePin(string value)

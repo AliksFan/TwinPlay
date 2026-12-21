@@ -62,6 +62,7 @@ namespace TwinPlay
         public bool CanExport { get { return RoomVisit != Guid.Empty && supported; } }
         public bool HasFocus { get { return composition.IsKeyboardFocusWithin; } }
         public bool ComposerOpen { get { return IsEditing; } }
+        public bool CanOpenComposer { get { return RoomVisit != Guid.Empty && access == ChatAccess.Ready && surface.IsVisible; } }
         public FrameworkElement Composer { get { return composition; } }
         private bool IsEditing { get { return composition.Visibility == Visibility.Visible; } }
 

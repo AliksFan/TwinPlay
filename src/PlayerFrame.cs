@@ -59,6 +59,7 @@ namespace TwinPlay
                 return;
             }
             SetOffset(value);
+            CompleteGuide(GuideTopic.Alignment);
         }
 
         private void SetOffset(double value, bool follow = false)
@@ -95,7 +96,7 @@ namespace TwinPlay
 
         public AlignmentMedia GetAlignmentMedia()
         {
-            return inRoom && AlignmentIdentity != null && source != null && source.IsAvailable
+            return inRoom && !waitingForWebView && AlignmentIdentity != null && source != null && source.IsAvailable
                 ? new AlignmentMedia(source, AlignmentIdentity, duration) : null;
         }
 
@@ -105,6 +106,7 @@ namespace TwinPlay
                 !media.Identity.Matches(state) || !source.IsAvailable || !(Math.Abs(offset) <= MaxPersonalOffset))
                 return false;
             SetOffset(offset, follow: true);
+            CompleteGuide(GuideTopic.Alignment);
             return true;
         }
 

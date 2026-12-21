@@ -13,6 +13,14 @@ namespace TwinPlay
 {
     internal sealed partial class EpisodePanel
     {
+        public event Action GuideEdited;
+
+        private void NotifyGuideEdited()
+        {
+            if (GuideEdited != null)
+                GuideEdited();
+        }
+
         private static readonly string[] VideoExtensions =
             { ".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpeg", ".mpg", ".mkv", ".webm", ".ts", ".m2ts", ".flv" };
         private readonly Window window;
@@ -33,6 +41,7 @@ namespace TwinPlay
         private bool checkingCurrentRow;
         private bool lastListVisible, lastRowVisible, lastFillVisible;
         public Action<bool, bool, bool> CurrentRowVisibilityChanged { private get; set; }
+        public Func<bool> RequireWebView { private get; set; }
         private bool clearSoloLast;
         public bool SoloCurrentWasRemoved { get { return !inRoom && clearSoloLast; } }
 
@@ -215,12 +224,17 @@ namespace TwinPlay
             UpdateEpisodeMenu();
         }
 
-        public void OpenRoomPanel(bool locateMember)
+        public void OpenRoomPanel(bool keepOpen)
         {
-            if (locateMember)
+            if (keepOpen)
                 ShowSidebar(false);
             else
                 ToggleSidebar(false);
+        }
+
+        public void OpenEpisodePanel()
+        {
+            ShowSidebar(true);
         }
 
         private void ToggleSidebar(bool showEpisodes)
@@ -330,6 +344,8 @@ namespace TwinPlay
                 return;
             bool cinema = InCinema;
             if (cinema && (!canControl || (target != BilibiliTarget.Append && !CanSetCinema(slot))))
+                return;
+            if (RequireWebView != null && !RequireWebView())
                 return;
             var table = cinema ? Cinema : null;
             int room = roomGeneration;
@@ -441,7 +457,8 @@ namespace TwinPlay
                 replacement[index] = null;
                 cleared++;
             }
-            ChangeSources(replacement, selected, undoNotice: "已设为空位 · " + cleared + " 格");
+            if (ChangeSources(replacement, selected, undoNotice: "已设为空位 · " + cleared + " 格"))
+                NotifyGuideEdited();
         }
 
         private bool CanInsert(int[] selected)
@@ -495,7 +512,8 @@ namespace TwinPlay
                 list.ScrollIntoView(list.Items[destination]);
                 return;
             }
-            ChangeSources(reordered, newSelection, followSource: true);
+            if (ChangeSources(reordered, newSelection, followSource: true))
+                NotifyGuideEdited();
         }
 
         private static List<T> MoveLayout<T>(IList<T> rows, int[] selected, int boundary, out int destination)

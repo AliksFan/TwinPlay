@@ -118,9 +118,9 @@ namespace TwinPlay
             get { return solo == null && IsFreeViewing && !memberRows.Any(row => row.HasCurrentSource); }
         }
 
-        private void UpdateFreeRoomSourcePrompt()
+        private void UpdateFreeRoomSourcePrompt(bool rosterReceived = false)
         {
-            player.SetFreeRoomWaitingForSource(FreeRoomWaitingForSource);
+            player.SetFreeRoomWaitingForSource(FreeRoomWaitingForSource, rosterReceived);
         }
 
         private string SharedPlaybackSource()

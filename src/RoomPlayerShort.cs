@@ -45,6 +45,12 @@ namespace TwinPlay
         {
             if (!IsShortVideo || state.Viewing.Short.Work != null)
                 return;
+            var runtime = WebViewRuntime.Current.State;
+            if (shortRoomAction != null && !runtime.CanUseWebView)
+            {
+                ShowWebViewAction(runtime);
+                return;
+            }
             ShowMessage(shortRoomPrompt);
             var button = Find<Button>("StartShortRoom");
             button.Content = shortRoomAction;
@@ -231,6 +237,15 @@ namespace TwinPlay
                 return;
             }
             douyinWork = work;
+            if (!WebViewRuntime.Current.State.CanUseWebView)
+            {
+                if (prepared != null)
+                    ReleaseShortPreload(prepared);
+                lastDouyinOpeningRoute = null;
+                SetMediaName("抖音 · " + work.Id);
+                BlockWebPlayback();
+                return;
+            }
             var opened = prepared == null ? new DouyinPlayer() : prepared.Douyin;
             douyin = opened;
             opened.MediaInput += OnMediaInput;

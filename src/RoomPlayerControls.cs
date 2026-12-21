@@ -104,9 +104,10 @@ namespace TwinPlay
                 ToggleMute();
             };
             InitializeSettings();
+            InitializeShortcutReference();
             InitializePlaybackPresentation();
-            Find<Button>("ShowMembers").Click += delegate { CloseWorkSocial(); CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); CloseViewingFlyout(); };
-            Find<Button>("ShowEpisodes").Click += delegate { CloseWorkSocial(); CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); CloseViewingFlyout(); };
+            foreach (var entry in new[] { "ShowMembers", "ShowEpisodes", "HomeWatchSolo", "HomeCreateRoom", "HomeJoinRoom" })
+                Find<Button>(entry).Click += delegate { CloseWorkSocial(); CloseVolumeFlyout(); CloseMore(); CloseDanmaku(); CloseViewingFlyout(); };
             volume.PreviewMouseLeftButtonDown += BeginVolumeDrag;
             volume.PreviewMouseMove += MoveVolumeDrag;
             volume.PreviewMouseLeftButtonUp += EndVolumeDrag;
@@ -184,6 +185,7 @@ namespace TwinPlay
             };
             chrome.MouseLeftButtonDown += OnSurfaceDown;
             chrome.MouseLeftButtonUp += OnSurfaceUp;
+            InitializeGuide();
             UpdateAudioButton();
         }
 
@@ -367,7 +369,7 @@ namespace TwinPlay
                 args.Handled = args.IsRepeat || EscapePlaybackSurface();
                 return;
             }
-            args.Handled = InvokeShortcut(args.Key, args.IsRepeat);
+            args.Handled = TryOpenShortcutReference(args.Key, args.IsRepeat) || InvokeShortcut(args.Key, args.IsRepeat);
         }
 
         private bool EscapePlaybackSurface()
@@ -396,7 +398,7 @@ namespace TwinPlay
             else if (windowChrome.Fullscreen)
                 SetFullscreen(false);
             else
-                return false;
+                return DismissActiveGuide();
             return true;
         }
 
@@ -621,6 +623,8 @@ namespace TwinPlay
             if (controlsVisible == visible && animate)
                 return;
             controlsVisible = visible;
+            if (!visible)
+                HideGuide();
             int transition = ++controlsTransition;
             if (visible)
                 sourceBar.Visibility = playbackBar.Visibility = Visibility.Visible;
@@ -664,6 +668,8 @@ namespace TwinPlay
             var now = PlaybackState.Now;
             if (roomFeedback.IsVisible && now >= feedbackUntil)
                 roomFeedback.Visibility = Visibility.Collapsed;
+            RefreshGuide();
+            UpdateShortcutReference();
             if (web != null && web.Settings)
                 return;
             if (duration == 0 || cover.IsVisible)

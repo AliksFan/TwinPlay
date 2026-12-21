@@ -4,14 +4,15 @@ TwinPlay 是 Windows 桌面播放器。可以单独观看本地视频、B 站正
 
 ## 下载与运行
 
-需要 Windows 10 或 11 x64 和 .NET Framework 4.8。从 [GitHub Releases](https://github.com/AliksFan/TwinPlay/releases/tag/v0.3.0) 下载一个 ZIP，解压到新目录，再运行其中的 `TwinPlay.exe`。
+需要 Windows 10 或 11 x64 和 .NET Framework 4.8。将 [TwinPlay-0.4.0.zip](https://github.com/AliksFan/TwinPlay/releases/tag/v0.4.0) 完整解压，再运行 `TwinPlay.exe`。ZIP 内含 VLC 3.0.24 x64，网页视频优先使用系统的 WebView2 Evergreen。首次启动检测到缺少系统版时可选择「立即安装」或「稍后」。稍后仍可看本地视频和使用房间功能。
 
-| ZIP | 运行库 |
-| --- | --- |
-| `TwinPlay-0.3.0.zip`（推荐） | 内含 VLC 3.0.24 x64。网页视频与公网直连使用系统的 WebView2 Evergreen Runtime。[微软下载页](https://developer.microsoft.com/microsoft-edge/webview2/) |
-| `TwinPlay-0.3.0-portable.zip` | 内含同款 VLC 和固定版 WebView2 159.0.4402.55。[第三方告示](ThirdPartyNotices.txt) |
+覆盖升级前退出 TwinPlay，将标准包解压覆盖原程序目录。保留原有 `WebView2Runtime` 和自定义中转配置。已有的本机平台资料会继续使用。缺少系统版时，可使用仍可用的旧固定版运行库。详见[标准包用户说明](docs/0.4.0.md)。
 
-0.3.0 使用房间协议 13。房主与所有客机都需使用 0.3.0，协议 10 的 v0.2.0 无法与本版同房。
+本版继续使用房间协议 13。协议 10 的 v0.2.0 无法与本版同房。
+
+## 首页与操作引导
+
+空态首页提供「自己观看」「创建房间」「加入房间」。客机缺片时可从画面补片。情境提示可在观看设置中关闭或重看，`F1` 打开快捷键速查。若此键已另有绑定，可从观看设置打开速查。
 
 ## 观看模式
 
@@ -25,7 +26,7 @@ TwinPlay 是 Windows 桌面播放器。可以单独观看本地视频、B 站正
 
 ## 创建和加入房间
 
-1. 参与者需使用同一个可信中转服务。把可信运营者另行提供的 `TwinPlay.relay.conf` 放在 `TwinPlay.exe` 同目录。也可自行部署并填写主机、端口和证书配置。[部署说明](relay/README.md) · [配置示例](relay/TwinPlay.relay.conf.example)
+1. 房主和客机使用同一个中转。标准包可直接使用内置公共中转，无需授权码。该服务的房间共享容量和请求频率配额。自定义时，进程先用中转环境变量，其次用程序旁的 `TwinPlay.relay.conf`，两者均未设置时使用内置中转。自定义中转报错后可原地重试同一服务。切换服务需退出并重新打开 TwinPlay，原房间号只能在原服务使用。[中转配置与容量](relay/README.md) · [配置示例](relay/TwinPlay.relay.conf.example)
 2. 打开「房间」，选择模式和新成员的默认控制权限，点击「创建房间」。把 8 位房间号或邀请文字发给朋友。朋友粘贴到「房间号」后确认加入。
 3. 房间成员菜单可授予或收回播放控制权。具备控制权才能提交房间播放、进度、切集等操作。跟随成员可调本机音量、字幕等，也可以发房间消息。成员区可查看当前来源、播放状态和已确认线路。
 4. 客机先经中转入房，后台按同机／局域网、Radmin VPN、公网直连尝试可用线路，每次入房最多两轮。直连成功后仅切换该成员。短时断线会尝试恢复同一成员及其本机片源。公网直连的可用性取决于双方网络和中转服务是否支持信令。
@@ -44,10 +45,24 @@ TwinPlay 是 Windows 桌面播放器。可以单独观看本地视频、B 站正
 
 ~~~powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
-.\dist\TwinPlay-0.3.0\TwinPlay.exe
+.\dist\TwinPlay-0.4.0\TwinPlay.exe
 ~~~
 
-[版本说明](docs/0.3.0.md) · [房间号与本地探针](tests/room-code/README.md)
+源码构建可使用自定义中转。构建时可用 `-DefaultRelayConfiguration` 传入本机已核对的客户端连接配置，配置仅含 `host`、可选 `port` 和可选 `cert-sha256`。普通构建可以省略该参数。
+
+### 制作标准包
+
+在干净提交中用 Windows PowerShell 运行。使用尚未创建的输出与暂存目录，参数中的 ZIP 和连接配置为已准备好的本机输入。
+
+```powershell
+.\Package-Standard.ps1 -OutputDirectory .\dist\release-0.4.0 `
+  -StagingDirectory .\dist\standard-staging `
+  -BaselineZip $baselineZip -DefaultRelayConfiguration $relayConfiguration
+```
+
+脚本离线校验并使用 v0.3.0 标准 ZIP 中的 VLC 与许可文件，以及本机缓存中的托管依赖与 SDK。提供 `-CacheDirectory` 可指定缓存目录。输出为 `TwinPlay-0.4.0.zip`、`TwinPlay-0.4.0.json`、`TwinPlay-0.4.0.dependencies.json` 和 `TwinPlay-0.4.0.SHA256SUMS.txt`。来源提交和包内文件清单记录于 `TwinPlay-0.4.0.json`。
+
+[v0.3.0 历史版本说明](docs/0.3.0.md) · [房间号与本地探针](tests/room-code/README.md)
 
 ## 许可证
 

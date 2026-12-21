@@ -72,7 +72,7 @@ namespace TwinPlay
                 player.SetStartupShortWork(null);
             }
             // Foreground activity owns further reads once the user enters short-video mode.
-            if (active != null || player.ShortMemoryPressure)
+            if (active != null || player.ShortMemoryPressure || !webViewRuntime.State.CanUseWebView)
                 return;
             shortRotation.Prepare(ordered, 0, null, retryFailures: false);
             if (startupShortPick == null)

@@ -308,17 +308,129 @@
     <!-- The same controls are mounted in an owned, per-pixel layered window above both native video presenters. -->
     <Grid x:Name="MovieChrome" Background="#01000000" Focusable="True" FocusVisualStyle="{x:Null}" InputMethod.IsInputMethodEnabled="False"
           AutomationProperties.Name="视频画面">
+      <Border x:Name="MediaEmptyBackdrop" Visibility="Collapsed" IsHitTestVisible="False">
+        <Border.Background>
+          <RadialGradientBrush Center="0.5,0.46" GradientOrigin="0.5,0.46" RadiusX="0.66" RadiusY="0.76">
+            <GradientStop Offset="0" Color="#151F22" />
+            <GradientStop Offset="0.66" Color="#0C1113" />
+            <GradientStop Offset="1" Color="#080B0D" />
+          </RadialGradientBrush>
+        </Border.Background>
+      </Border>
       <Border x:Name="MediaCover" Panel.ZIndex="0" HorizontalAlignment="Center" VerticalAlignment="Center"
-              MaxWidth="470" Margin="20,55,20,90" Background="#EA131719" Padding="20,16" CornerRadius="10">
-        <StackPanel>
+              MaxWidth="470" Margin="20,55,20,90" CornerRadius="10" Visibility="Collapsed">
+        <Border.Resources>
+          <Style x:Key="CoverAction" TargetType="Button" BasedOn="{StaticResource PlayerButton}">
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="Background" Value="#252D31" />
+            <Setter Property="BorderBrush" Value="#3A4448" />
+            <Setter Property="MinHeight" Value="41" />
+            <Setter Property="Padding" Value="13,0" />
+            <Setter Property="Margin" Value="4,2" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="ContentTemplate">
+              <Setter.Value>
+                <DataTemplate>
+                  <StackPanel Orientation="Horizontal">
+                    <Path Data="{Binding Tag, RelativeSource={RelativeSource AncestorType=Button}}"
+                          Width="16" Height="16" Stretch="Uniform" StrokeThickness="1.6"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                          VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock Text="{Binding}"
+                               Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </DataTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+          <Style x:Key="CoverPrimaryAction" TargetType="Button" BasedOn="{StaticResource CoverAction}">
+            <Setter Property="Background" Value="{StaticResource CinemaAccent}" />
+            <Setter Property="BorderBrush" Value="{StaticResource CinemaAccent}" />
+            <Setter Property="Foreground" Value="#132C28" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+          </Style>
+          <Geometry x:Key="CoverPlayIcon">M4,3 L16,10 4,17 Z</Geometry>
+          <Geometry x:Key="CoverHostIcon">M12,6 A4,4 0 1 1 4,6 A4,4 0 1 1 12,6 M1,18 V16 Q1,11 8,11 Q14,11 14,16 V18 M15,8 H21 M18,5 V11</Geometry>
+          <Geometry x:Key="CoverJoinIcon">M2,10 H14 M9,5 L14,10 9,15 M13,2 H20 V18 H13</Geometry>
+          <Geometry x:Key="CoverFolderIcon">M2,5 Q2,3 4,3 H8 L10,5 H17 Q19,5 19,7 V15 Q19,17 17,17 H4 Q2,17 2,15 Z M2,7 H19</Geometry>
+          <Geometry x:Key="CoverBilibiliIcon">M4,6 H17 Q19,6 19,8 V15 Q19,17 17,17 H4 Q2,17 2,15 V8 Q2,6 4,6 Z M7,2 L10.5,6 14,2 M7,10 V13 M14,10 V13</Geometry>
+        </Border.Resources>
+        <Border.Style>
+          <Style TargetType="Border">
+            <Setter Property="Background" Value="#EA131719" />
+            <Setter Property="Padding" Value="20,16" />
+            <Style.Triggers>
+              <Trigger Property="Tag" Value="Home">
+                <Setter Property="Background" Value="{x:Null}" />
+                <Setter Property="Padding" Value="0" />
+              </Trigger>
+              <Trigger Property="Tag" Value="RoomMissing">
+                <Setter Property="Background" Value="{x:Null}" />
+                <Setter Property="Padding" Value="0" />
+              </Trigger>
+            </Style.Triggers>
+          </Style>
+        </Border.Style>
+        <StackPanel x:Name="MediaCoverContent">
+          <StackPanel x:Name="EmptyPlayerHome" AutomationProperties.AutomationId="EmptyPlayerHome" Visibility="Collapsed">
+            <StackPanel x:Name="HomeCoverBrand" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,24">
+              <Grid Width="36" Height="32" Margin="0,0,12,0" VerticalAlignment="Center" IsHitTestVisible="False">
+                <Path Data="M2,3 Q2,1 4,2 L25,14 Q27,16 25,18 L4,30 Q2,31 2,29 Z"
+                      Fill="{StaticResource CinemaAccent}" />
+                <Path Data="M15,3 L34,15 Q35,16 34,17 L15,29"
+                      Stroke="{StaticResource CinemaAccent}" StrokeThickness="2.6"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+              </Grid>
+              <TextBlock Text="TwinPlay" FontSize="28" FontWeight="SemiBold" VerticalAlignment="Center" />
+            </StackPanel>
+            <WrapPanel HorizontalAlignment="Center">
+              <Button x:Name="HomeWatchSolo" AutomationProperties.AutomationId="HomeWatchSolo"
+                      AutomationProperties.Name="自己观看" Content="自己观看" Style="{StaticResource CoverPrimaryAction}" Tag="{StaticResource CoverPlayIcon}" />
+              <Button x:Name="HomeCreateRoom" AutomationProperties.AutomationId="HomeCreateRoom"
+                      AutomationProperties.Name="创建房间" Content="创建房间" Style="{StaticResource CoverAction}" Tag="{StaticResource CoverHostIcon}" />
+              <Button x:Name="HomeJoinRoom" AutomationProperties.AutomationId="HomeJoinRoom"
+                      AutomationProperties.Name="加入房间" Content="加入房间" Style="{StaticResource CoverAction}" Tag="{StaticResource CoverJoinIcon}" />
+            </WrapPanel>
+          </StackPanel>
+          <Border x:Name="MissingEpisodeIcon" Width="56" Height="56" Margin="0,0,0,12" CornerRadius="16"
+                  HorizontalAlignment="Center" Background="#1A2628" IsHitTestVisible="False" Visibility="Collapsed">
+            <Path Data="M3,3 Q3,2 5,2 H23 Q25,2 25,4 V20 Q25,22 23,22 H5 Q3,22 3,20 Z M8,2 V22 M20,2 V22 M3,8 H8 M3,16 H8 M20,8 H25 M20,16 H25 M11,12 H17 M14,9 V15"
+                  Width="27" Height="25" Stretch="Uniform" Stroke="{StaticResource CinemaAccent}"
+                  StrokeThickness="1.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+          </Border>
           <TextBlock x:Name="MediaMessage" AutomationProperties.AutomationId="MediaMessage"
-                     Text="请选择本地视频或 B 站视频" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
-                     TextAlignment="Center" Margin="0,0,0,10" />
+                     TextWrapping="Wrap" TextAlignment="Center">
+            <TextBlock.Style>
+              <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                <Setter Property="Foreground" Value="{StaticResource Muted}" />
+                <Setter Property="Margin" Value="0,0,0,10" />
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Tag, ElementName=MediaCover}" Value="RoomMissing">
+                    <Setter Property="FontSize" Value="21" />
+                    <Setter Property="FontWeight" Value="SemiBold" />
+                    <Setter Property="Foreground" Value="{StaticResource Ink}" />
+                    <Setter Property="Margin" Value="0,0,0,5" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </TextBlock.Style>
+          </TextBlock>
+          <StackPanel x:Name="MissingEpisodeDetail" Visibility="Collapsed" Margin="0,0,0,17">
+            <TextBlock x:Name="MissingEpisodeProgress" AutomationProperties.AutomationId="MissingEpisodeProgress"
+                       TextWrapping="Wrap" TextAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" />
+            <TextBlock x:Name="MissingFollowHelp" Text="选好对应视频后，会自动跟随房间进度。" TextWrapping="Wrap" TextAlignment="Center"
+                       Foreground="{StaticResource Muted}" FontSize="13" Margin="0,6,0,0" />
+          </StackPanel>
           <WrapPanel x:Name="ChooseMissing" HorizontalAlignment="Center">
             <Button x:Name="ChooseMissingVideo" AutomationProperties.AutomationId="ChooseMissingVideo"
-                    Content="打开视频" Style="{StaticResource PlayerButton}" />
+                    Content="打开视频" Tag="{StaticResource CoverFolderIcon}" IsTabStop="False" Focusable="False"
+                    Style="{StaticResource PlayerButton}" />
             <Button x:Name="ChooseMissingBilibili" AutomationProperties.AutomationId="ChooseMissingBilibili"
-                    Content="B 站视频" Style="{StaticResource PlayerButton}" />
+                    Content="B 站视频" Tag="{StaticResource CoverBilibiliIcon}" IsTabStop="False" Focusable="False"
+                    Style="{StaticResource PlayerButton}" />
           </WrapPanel>
           <Button x:Name="OpenEndedEpisodes" AutomationProperties.AutomationId="OpenEndedEpisodes" Content="打开分集"
                   Style="{StaticResource PlayerButton}" HorizontalAlignment="Center" Visibility="Collapsed" />
@@ -326,6 +438,8 @@
             <Button x:Name="StartShortRoom" AutomationProperties.AutomationId="StartShortRoom"
                     Style="{StaticResource PlayerButton}" Visibility="Collapsed" />
             <Button x:Name="RetryShortWork" AutomationProperties.AutomationId="RetryShortWork" Content="重新加载"
+                    Style="{StaticResource PlayerButton}" Visibility="Collapsed" />
+            <Button x:Name="MediaWebViewAction" AutomationProperties.AutomationId="MediaWebViewAction"
                     Style="{StaticResource PlayerButton}" Visibility="Collapsed" />
           </StackPanel>
         </StackPanel>
@@ -433,6 +547,21 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <ContentControl x:Name="ViewingFlyoutContent" HorizontalContentAlignment="Stretch" />
         </ScrollViewer>
+      </Border>
+
+      <Border x:Name="WebViewNotice" Panel.ZIndex="4" HorizontalAlignment="Center" VerticalAlignment="Top"
+              MaxWidth="390" Margin="16,60,16,0" Visibility="Collapsed" Padding="14,10"
+              Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <TextBlock x:Name="WebViewNoticeText" AutomationProperties.AutomationId="WebViewNoticeText"
+                     AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
+          <WrapPanel HorizontalAlignment="Right" Margin="0,8,0,0">
+            <Button x:Name="InstallWebView" AutomationProperties.AutomationId="InstallWebView"
+                    Content="立即安装" Style="{StaticResource CinemaButton}" Margin="0,0,6,0" />
+            <Button x:Name="DeferWebView" AutomationProperties.AutomationId="DeferWebView"
+                    Content="稍后" Style="{StaticResource CinemaButton}" />
+          </WrapPanel>
+        </StackPanel>
       </Border>
 
       <Border x:Name="RoomFeedback" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16,68,16,0"
@@ -560,6 +689,25 @@
         </Border>
       </Grid>
 
+      <Canvas x:Name="GuideLayer" Panel.ZIndex="3" ClipToBounds="True">
+        <Rectangle x:Name="GuideOutline" IsHitTestVisible="False" Stroke="{StaticResource CinemaAccent}"
+                   StrokeThickness="1.25" RadiusX="6" RadiusY="6" Visibility="Collapsed" />
+        <Border x:Name="GuideCard" AutomationProperties.AutomationId="GuideCard" Visibility="Hidden"
+                Background="#202A2D" BorderBrush="#506061" BorderThickness="1" CornerRadius="10" Padding="11,8,11,5">
+          <StackPanel>
+            <TextBlock x:Name="GuideTitle" Foreground="{StaticResource CinemaAccent}" FontSize="14"
+                       FontWeight="SemiBold" AutomationProperties.HeadingLevel="Level2" />
+            <TextBlock x:Name="GuideBody" Margin="0,4,0,2" Foreground="#E0E8E7" FontSize="13" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+              <Button x:Name="GuideDisable" AutomationProperties.AutomationId="GuideDisable" Content="不再提示"
+                      Style="{StaticResource CinemaButton}" FontSize="12" MinHeight="29" Padding="6,0" />
+              <Button x:Name="GuideDismiss" AutomationProperties.AutomationId="GuideDismiss"
+                      Style="{StaticResource CinemaButton}" FontSize="12" MinHeight="29" Padding="6,0" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </Canvas>
+
       <Border x:Name="MorePanel" AutomationProperties.AutomationId="MorePanel"
               Background="#191E21" BorderBrush="#3C4648" BorderThickness="1"
               CornerRadius="10" Padding="10,8,10,9" Margin="16,60,24,88" Width="334"
@@ -587,6 +735,21 @@
                     <TextBlock Text="快捷键" VerticalAlignment="Center" />
                   </DockPanel>
                 </Button>
+                <Button x:Name="ShortcutReference" AutomationProperties.AutomationId="ShortcutReference"
+                        Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock x:Name="ShortcutReferenceKey" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="快捷键速查" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Button x:Name="GuideToggle" AutomationProperties.AutomationId="GuideToggle" Style="{StaticResource SettingsRow}">
+                  <DockPanel>
+                    <TextBlock x:Name="GuideEnabledLabel" DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" />
+                    <TextBlock Text="操作引导" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Button>
+                <Button x:Name="GuideRestart" AutomationProperties.AutomationId="GuideRestart"
+                        Content="重新查看引导" Style="{StaticResource SettingsRow}" />
                 <TextBlock x:Name="PlaybackSettingsTitle" Text="播放" Style="{StaticResource SettingsGroupTitle}" />
                 <Button x:Name="PlaybackRate" AutomationProperties.AutomationId="PlaybackRate"
                         AutomationProperties.Name="播放倍速" Style="{StaticResource SettingsRow}">
@@ -674,6 +837,15 @@
               <StackPanel x:Name="ShortcutSettingsPage" AutomationProperties.AutomationId="ShortcutSettingsPage" Visibility="Collapsed" Margin="6,2,6,2">
                 <StackPanel x:Name="ShortcutRows" />
               </StackPanel>
+              <StackPanel x:Name="ShortcutReferencePage" AutomationProperties.AutomationId="ShortcutReferencePage"
+                          Visibility="Collapsed" Margin="7,3,7,3">
+                <TextBlock x:Name="ShortcutReferenceContext" Style="{StaticResource SettingsGroupTitle}" />
+                <StackPanel x:Name="ShortcutReferenceRows" />
+                <DockPanel Margin="0,0,0,6">
+                  <TextBlock DockPanel.Dock="Right" Style="{StaticResource SettingsValue}" Text="Esc" />
+                  <TextBlock x:Name="ShortcutReferenceEscape" Foreground="{StaticResource Muted}" TextWrapping="Wrap" />
+                </DockPanel>
+              </StackPanel>
               <StackPanel x:Name="ChatSettingsPage" Visibility="Collapsed" Margin="6,4,6,2" />
               <StackPanel x:Name="IntroSettingsPage" Visibility="Collapsed" Margin="6,4,6,2">
                 <TextBlock Text="跳过时长（秒）" FontSize="13" Margin="0,0,0,5" />
@@ -733,6 +905,7 @@
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto" />
               <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
@@ -1049,6 +1222,7 @@
                         Height="2" Visibility="Collapsed" />
               </Canvas>
             </Grid>
+            <StackPanel x:Name="GuideSidebar" Grid.Row="4" Margin="0,4,0,0" Visibility="Collapsed" />
             <TextBlock x:Name="EpisodeNotice" Grid.Row="2" Margin="0,5,0,0" Visibility="Collapsed" FontSize="13"
                        TextWrapping="Wrap" AutomationProperties.AutomationId="EpisodeNotice" />
             <StackPanel Grid.Row="3">

@@ -40,6 +40,7 @@ namespace TwinPlay
                 footer.Children.Add(sourceSummary);
                 sourceSettings.Children.Add(footer);
                 sourceOptions = new StackPanel();
+                player.SetGuideSourceChoices(sourceOptions);
                 sourceSettings.Children.Add(new ScrollViewer
                 {
                     Content = sourceOptions, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -102,6 +103,7 @@ namespace TwinPlay
                     return;
                 if (!shortSources.Set(source, toggle.IsChecked == true))
                     ShowFeedback("来源选择无法保存，当前窗口仍会使用本次选择。", true);
+                player.CompleteGuide(GuideTopic.ShortSources);
                 SetShortSourceNotice(null);
                 RefreshShortSourceSettings();
                 CancelShortForProfileChange();

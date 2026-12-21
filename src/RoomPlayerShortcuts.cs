@@ -200,6 +200,7 @@ namespace TwinPlay
                 "。输入 0 可关闭快捷跳转。";
             skipSettings.ToolTip = Hint(PlayerShortcut.SkipIntro, "跳过片头");
             UpdateFullscreenHint();
+            UpdateShortcutReference();
         }
 
         private void UpdatePlaybackAccessHints()
@@ -238,7 +239,7 @@ namespace TwinPlay
         public void TrackShortcutMenu(ContextMenu menu)
         {
             CinemaControls.Apply(menu);
-            menu.Opened += delegate { shortcutMenu = menu; };
+            menu.Opened += delegate { shortcutMenu = menu; HideGuide(); };
             menu.Closed += delegate { if (shortcutMenu == menu) shortcutMenu = null; };
             menu.PreviewKeyDown += OnPlayerKey;
             menu.AddHandler(MenuItem.ClickEvent, new RoutedEventHandler((sender, args) =>
@@ -258,7 +259,7 @@ namespace TwinPlay
                 CancelSocialFollow();
             else if (key == Key.Escape)
                 EscapePlaybackSurface();
-            else
+            else if (!TryOpenShortcutReference(key, false))
                 InvokeShortcut(key, false);
         }
 

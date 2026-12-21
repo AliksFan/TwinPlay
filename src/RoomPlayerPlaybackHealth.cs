@@ -28,7 +28,7 @@ namespace TwinPlay
             var viewing = state.Viewing;
             if (viewing != null && viewing.Mode == RoomMode.Cinema && viewing.CinemaFinished)
                 return PlaybackHealth.Finished;
-            if (playbackFailed)
+            if (playbackFailed || waitingForWebView)
                 return PlaybackHealth.Failed;
             if (web == null && player == null && douyin == null)
             {

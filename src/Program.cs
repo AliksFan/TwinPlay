@@ -20,9 +20,9 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("TwinPlay")]
 [assembly: AssemblyProduct("TwinPlay")]
 [assembly: AssemblyDescription("TwinPlay 本地和 B 站分集同步")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
-[assembly: AssemblyInformationalVersion("0.3.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyInformationalVersion("0.4.0")]
 
 namespace TwinPlay
 {
@@ -91,6 +91,7 @@ namespace TwinPlay
         public WindowController(Window window)
         {
             this.window = window;
+            webViewRuntime = WebViewRuntime.Current;
             nickname = Get<TextBox>("Nickname");
             roomCodeInput = Get<TextBox>("RoomCodeInput");
             createRoom = Get<Button>("CreateRoom");
@@ -100,6 +101,8 @@ namespace TwinPlay
             player = new RoomPlayer(window, RequestPlayback, ReportVideoEnd,
                 entry => EditCinema(CinemaCommand.Select(entry), null));
             episodes = new EpisodePanel(window, RequestPlayback, SetEpisodeList, ShowFeedback, player.TrackShortcutMenu);
+            episodes.RequireWebView = RequireWebView;
+            episodes.GuideEdited += delegate { player.CompleteGuide(GuideTopic.Episodes); };
             player.EpisodeFullscreenChanging = episodes.PreserveFullscreenScroll;
             episodes.CurrentRowVisibilityChanged = player.SetEpisodePanelVisibility;
             player.EpisodeNameResolved += episodes.RefreshPlayableEpisodeNames;
@@ -142,6 +145,7 @@ namespace TwinPlay
             };
             AttachRoomPresentation();
             AttachPlatformAccounts();
+            AttachWebViewRuntime();
             Get<Button>("CopyRoomCode").Click += delegate { CopyRoomCode(); };
             Get<ItemsControl>("Members").AddHandler(Button.ClickEvent, new RoutedEventHandler(OnMemberAction));
             window.Closing += OnWindowClosing;
@@ -302,7 +306,8 @@ namespace TwinPlay
                 RoomLog.Write("HOST_RELAY_START_FAILED " + error.GetType().Name);
                 if (!closing && !cancelOpeningHost)
                 {
-                    ShowRoomFeedback("暂时无法获取房间号，请检查网络后重试。", true);
+                    var failure = error as RelayTransportException;
+                    ShowRoomFeedback(failure == null ? "暂时无法获取房间号，请检查网络后重试。" : failure.Message, true);
                 }
             }
             try
@@ -510,6 +515,7 @@ namespace TwinPlay
 
         private void EnterRoom(bool asHost, bool canControl)
         {
+            runtimePlaybackScope++;
             SuspendSoloForRoom(asHost);
             Get<Button>("RestartSoloEpisode").Visibility = Visibility.Collapsed;
             player.SetRoomAccess(true, canControl, asHost);
@@ -557,13 +563,16 @@ namespace TwinPlay
                 row.SetRouteDetails(roomRouteDetails);
                 return row;
             }).ToArray();
+            if (asHost && rows.Any(row => row.CanChangePermission && row.CanControl &&
+                memberRows.Any(previous => previous.Id == row.Id && !previous.CanControl)))
+                player.CompleteGuide(GuideTopic.Permission);
             if (!rows.SequenceEqual(memberRows))
             {
                 memberRows = rows;
                 Get<ItemsControl>("Members").ItemsSource = memberRows;
             }
             UpdateLatencyLabels();
-            UpdateFreeRoomSourcePrompt();
+            UpdateFreeRoomSourcePrompt(rosterReceived: true);
             bool canControl = !guestReconnecting && members.First(member => member.Id == self).CanControlPlayback;
             player.SetRoomAccess(true, canControl, asHost);
             episodes.SetRoomAccess(true, canControl);
@@ -808,7 +817,12 @@ namespace TwinPlay
 
         private void CopyRoomCode()
         {
-            try { Clipboard.SetText(roomCode); ShowRoomFeedback("已复制房间号。"); }
+            try
+            {
+                Clipboard.SetText(roomCode);
+                player.CompleteGuide(GuideTopic.Invite);
+                ShowRoomFeedback("已复制房间号。");
+            }
             catch (ExternalException) { ShowRoomFeedback("复制失败。可选中房间号后按 Ctrl+C。", true); }
         }
 
@@ -824,6 +838,7 @@ namespace TwinPlay
             guest = null;
             if (solo == null)
             {
+                runtimePlaybackScope++;
                 ResetShortReservations();
                 player.Chat.Clear();
                 ClearCinemaRequests();

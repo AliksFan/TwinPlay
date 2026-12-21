@@ -35,6 +35,8 @@ namespace TwinPlay
             {
                 if (!player.ToggleViewingFlyout(accountsPanel, Get<Button>("ShowAccounts")))
                     return;
+                if (!webViewRuntime.State.CanUseWebView)
+                    return;
                 bilibiliAccount.Refresh(false);
                 douyinAccount.Refresh(false);
             };
@@ -78,8 +80,25 @@ namespace TwinPlay
         {
             var bili = bilibiliAccount.Status;
             var douyin = douyinAccount.Status;
+            UpdatePlatformAccountRows(bili, douyin);
+            RefreshSocialSessions(bili, douyin);
+            UpdateShortAccounts(bili, douyin);
+        }
+
+        private void UpdatePlatformAccountRows(PlatformAccountStatus bili, PlatformAccountStatus douyin)
+        {
             UpdateAccountRow(bilibiliRow, bili, "B 站");
             UpdateAccountRow(douyinRow, douyin, "抖音");
+            var runtime = webViewRuntime.State;
+            foreach (var row in new[] { bilibiliRow, douyinRow })
+            {
+                row.Official.IsEnabled = runtime.InstallState != WebViewRuntimeInstallState.Installing || runtime.CanUseWebView;
+                if (runtime.CanUseWebView)
+                    continue;
+                row.Status.Text = "需要 WebView2";
+                row.Official.Content = WebViewInstallButton(runtime, "安装 WebView2");
+                AutomationProperties.SetName(row.Official, (row == bilibiliRow ? "B 站" : "抖音") + " · " + row.Official.Content);
+            }
             bool ready = bili != null && bili.SignedIn && douyin != null && douyin.SignedIn;
             Get<Canvas>("AccountsReadyMark").Visibility = ready ? Visibility.Visible : Visibility.Collapsed;
             var button = Get<Button>("ShowAccounts");
@@ -87,8 +106,6 @@ namespace TwinPlay
             AutomationProperties.SetName(button, label);
             if (Get<FrameworkElement>("AccountsLoginMark").Visibility != Visibility.Visible)
                 button.ToolTip = label;
-            RefreshSocialSessions(bili, douyin);
-            UpdateShortAccounts(bili, douyin);
         }
 
         private static void UpdateAccountRow(AccountRow row, PlatformAccountStatus account, string platform)
@@ -122,6 +139,11 @@ namespace TwinPlay
 
         private void OpenPlatformLogin(bool bilibili)
         {
+            if (!RequireWebView())
+            {
+                StartWebViewInstall();
+                return;
+            }
             string previous;
             try { previous = PlatformWebProfiles.Current(bilibili); }
             catch (IOException) { ShowFeedback("无法读取 TwinPlay 网页资料。请检查资料目录后重试。", true); return; }

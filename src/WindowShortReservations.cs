@@ -122,7 +122,7 @@ namespace TwinPlay
         private void SyncShortPreloads()
         {
             var active = ActiveShort;
-            if (active == null || guestReconnecting)
+            if (active == null || guestReconnecting || !webViewRuntime.State.CanUseWebView)
             {
                 player.SetShortPresentationPreview(true, null);
                 player.SetShortPresentationPreview(false, null);
@@ -190,6 +190,7 @@ namespace TwinPlay
         private void ConsiderShortReservation()
         {
             if (!CanLeadShort || shortFlight != null || ShortAcceptancePending || AwaitingShortRecent ||
+                !webViewRuntime.State.CanUseWebView ||
                 solo != null && player.ShortMemoryPressure)
                 return;
             var active = ActiveShort;

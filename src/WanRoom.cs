@@ -25,19 +25,22 @@ namespace TwinPlay
 
         public void Accept(string offer, Action<string, CancellationToken> answer, CancellationToken stop)
         {
-            WanRoomBrowser active;
+            WanRoomBrowser active = null;
             lock (gate)
             {
                 if (disposed || pending >= Room.Capacity - 1)
                     return;
                 pending++;
-                if (browser == null || browser.Failed)
+                if (WebViewRuntime.Current.State.CanUseWebView)
                 {
-                    if (browser != null)
-                        browser.Dispose();
-                    browser = new WanRoomBrowser();
+                    if (browser == null || browser.Failed)
+                    {
+                        if (browser != null)
+                            browser.Dispose();
+                        browser = new WanRoomBrowser();
+                    }
+                    active = browser;
                 }
-                active = browser;
             }
             Network.StartWorker(() =>
             {
@@ -46,6 +49,12 @@ namespace TwinPlay
                 string stage = "remote-candidates";
                 try
                 {
+                    if (active == null)
+                    {
+                        RoomLog.Write("HOST_WAN_SKIPPED_WEBVIEW");
+                        RejectOffer(answer, stop);
+                        return;
+                    }
                     using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stop))
                     {
                         limit.CancelAfter(WanRoomBrowser.AttemptMilliseconds);
@@ -72,22 +81,8 @@ namespace TwinPlay
                     if (!WanRoomBrowser.IsAttemptError(error))
                         throw;
                     RoomLog.Write("HOST_WAN_ATTEMPT_FAILED stage=" + stage + " " + error.GetType().Name);
-                    if (!answered && !stop.IsCancellationRequested)
-                    {
-                        try
-                        {
-                            using (var shortLimit = CancellationTokenSource.CreateLinkedTokenSource(stop))
-                            {
-                                shortLimit.CancelAfter(1000);
-                                answer("", shortLimit.Token);
-                            }
-                        }
-                        catch (Exception rejection)
-                        {
-                            if (!WanRoomBrowser.IsAttemptError(rejection))
-                                throw;
-                        }
-                    }
+                    if (!answered)
+                        RejectOffer(answer, stop);
                 }
                 finally
                 {
@@ -97,6 +92,25 @@ namespace TwinPlay
                         pending--;
                 }
             });
+        }
+
+        private static void RejectOffer(Action<string, CancellationToken> answer, CancellationToken stop)
+        {
+            if (stop.IsCancellationRequested)
+                return;
+            try
+            {
+                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stop))
+                {
+                    limit.CancelAfter(1000);
+                    answer("", limit.Token);
+                }
+            }
+            catch (Exception error)
+            {
+                if (!WanRoomBrowser.IsAttemptError(error))
+                    throw;
+            }
         }
 
         public void Dispose()
@@ -114,6 +128,8 @@ namespace TwinPlay
     {
         public static WanRoomStream Open(string invitation, CancellationToken stop)
         {
+            if (!WebViewRuntime.Current.State.CanUseWebView)
+                return null;
             var elapsed = Stopwatch.StartNew();
             var stream = new WanRoomStream(new WanRoomBrowser(), true);
             bool connected = false;

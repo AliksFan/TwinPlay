@@ -43,7 +43,10 @@ namespace TwinPlay
             if (updatingModeChoices || host == null || roomViewing == null)
                 return;
             if (host.SetRoomMode(mode, mode == RoomMode.Cinema ? episodes.CaptureCinemaSeed() : null))
+            {
                 Get<StackPanel>("HostModeSettings").Visibility = Visibility.Collapsed;
+                player.CompleteGuide(GuideTopic.Mode);
+            }
             else
                 UpdateViewingModeControls();
         }

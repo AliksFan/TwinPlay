@@ -4,7 +4,9 @@
 
 ## 客户端配置
 
-在 `TwinPlay.exe` 同目录创建 `TwinPlay.relay.conf`。同一房间的参与者使用同一个中转实例。中转支持续用原有可信配置。v0.3.0 使用房间协议 13，v0.2.0 使用协议 10。两种客户端可以各自使用中转服务，同一房间内需要统一客户端版本。以下为通用样例。
+v0.4.0 标准包已内置公共中转，对所有人开放建房，无需授权码。使用该中转的房间共享容量与请求频率配额。同一房间的参与者使用同一个中转实例。v0.4.0 与 v0.3.0 使用房间协议 13，v0.2.0 使用协议 10。
+
+使用自定义中转时，在 `TwinPlay.exe` 同目录创建 `TwinPlay.relay.conf`，例如：
 
 ```ini
 host=relay.example.invalid
@@ -15,7 +17,9 @@ port=443
 
 在服务器上可通过 `openssl x509 -in /etc/twinplay-relay/fullchain.pem -outform DER | openssl dgst -sha256` 取叶证书指纹。两段 TLS 分别在中转服务终止，房间主机和客机都需信任该服务的运营者。
 
-隔离进程也可设置 `TWINPLAY_RELAY_HOST`、`TWINPLAY_RELAY_PORT` 和可选的 `TWINPLAY_RELAY_CERT_SHA256`。使用任一个中转环境变量时，整个进程使用环境变量配置。端口缺省为 `443`。
+隔离进程也可设置 `TWINPLAY_RELAY_HOST`、`TWINPLAY_RELAY_PORT` 和 `TWINPLAY_RELAY_CERT_SHA256`。设置任意一项即使用环境变量，需在环境中提供主机名。否则优先使用程序旁的配置文件，两者都没有才使用标准包内置的中转。源码构建可在构建时从外部传入默认客户端配置。端口缺省为 `443`。文件存在但为空、格式不正确或无法读取时会提示配置错误。
+
+客户端持续使用本次运行中首次校验通过的连接配置。连接失败可在原操作重试，客户端不会自动回退到公共中转。更换地址、端口、证书指纹或配置来源后请重启程序。各中转分别分配房间号，原房间需回到原中转恢复。
 
 ## 集成接口
 
@@ -23,12 +27,12 @@ port=443
 
 - `RelayHostTransport.Open(Action<Stream> accept, Action<string> status)` 在工作线程调用，首次登记成功才返回。`Invitation` 此后固定。`accept` 在后台线程收到每位客机自己的双向连接，回调应尽快返回，可直接将连接转交工作线程。回调可并发触发。`status` 可为空，提供给连接状态提示，回调可由后台线程触发。
 - `RelayHostTransport.OpenWithRoomCode(Action<Stream> accept, Action<string> status, Func<byte[]> describeDirect)` 在工作线程调用，成功返回时 `RoomCode` 可用，格式为 8 位 ASCII 数字字符串，保留前导零。同一对象重新登记沿用编号。`describeDirect` 在首次登记和自动重登时同步调用，最多 4096 字节，`null` 视为空描述。回调须线程安全并尽快返回，只提供公开的直连候选及房间验证标识。候选格式和校验由客户端负责。
-- `RelayTransport.ResolveRoomCode(string code, bool useWan = false, CancellationToken stop = default)` 在工作线程仅查目录。输入可含复制产生的空白，格式不符抛 `RelayFailure.InvalidRoomCode`。返回 `RelayRoomInfo` 的 `Invitation` 和 `DirectDescriptor`。查号不占用成员名额，也不会触发房主 `accept`。客机先调用 `RelayTransport.Connect(info.Invitation, stop)`，入房后再尝试直连。目录失联由中转错误处理，失联期间已建立的客户端直连不依赖目录。
+- `RelayTransport.ResolveRoomCode(string code, bool useWan = false, CancellationToken stop = default)` 在工作线程仅查目录。输入可含复制产生的空白，格式不符抛 `RelayFailure.InvalidRoomCode`。返回 `RelayRoomInfo` 的 `Invitation` 和 `DirectDescriptor`。查号不占用成员名额，也不会触发房主 `accept`。客机查到房间后先调用 `RelayTransport.Connect(info.Invitation, stop)`，入房后再尝试直连。目录失联由中转错误处理，失联期间已建立的客户端直连不依赖目录。
 - `RelayTransport.IsInvitation(string value)` 判断 `TPR1.` 前缀。`RelayTransport.Connect(string invitation, CancellationToken stop)` 在工作线程建立新的双向数据连接，握手失败抛出 `RelayTransportException`（`IOException` 的子类）。连接支持独立读写超时与一个读线程、一个写线程。房间握手完成后可按现有 `Network.ReadTimeout` 调整读超时。
 - `RelayTransportException.Retryable` 区分临时网络故障、房间暂不可用、容量限制，以及已关闭房间、格式和身份等终止条件。客户端应限制客机重连总时长。服务收到房主正常关闭后会短期返回 `RelayFailure.Ended`，服务进程重启后则可能返回暂不可用。
 - `Dispose` 关闭房主控制连接和管理的客机数据连接。短暂断线期间，控制连接会重试登记原邀请。若服务器进程重启，仍在运行的房主会重新登记原邀请，客机需要重新连接。客机成员身份由端到端房间握手校验。
 
-### 房间号目录协议
+### .31 目录协议
 
 用同一个 TLS 端点和 `TPR1` 魔数，原 `REGISTER=1`、`JOIN=2`、`PAIR=3` 与控制帧保持兼容。下表字节数采用十进制。请求成功仍以 `OK=0` 起始，失败回复沿用 .30 状态码。
 
@@ -83,11 +87,11 @@ python3 relay/server.py --bind 0.0.0.0 --port 49443 \
 
 ### 启用目录与回退
 
-先在隔离 TLS 端点分别验证旧版与新版客户端的查号、中转入房、房号注册和重新登记。示例 systemd unit 启用 `StateDirectory=twinplay-relay`，以 `0700` 保护状态目录，并将 `--room-code-db` 指向该目录中的 `room-codes.sqlite3`。部署前保留当前 unit 和发布目录，确认 TCP 49443 无活动连接后更新 unit，运行 `daemon-reload` 并重启。目录使用 Python 标准库 SQLite，每个数据库由一个中转服务实例使用。
+先在隔离 TLS 端点用 .30 客户端验证原邀请，再验证 .31 查号、正式中转和服务重启后的原号恢复。示例 systemd unit 启用 `StateDirectory=twinplay-relay`，以 `0700` 保护状态目录，并将 `--room-code-db` 指向该目录中的 `room-codes.sqlite3`。部署前保留当前 unit 和发布目录，确认 TCP 49443 无活动连接后更新 unit，运行 `daemon-reload` 并重启。目录使用 Python 标准库 SQLite，每个数据库由一个中转服务实例使用。
 
 数据库保留已发号码、房间 ID、客机口令的哈希和撤销状态，受服务状态目录权限保护。候选描述和实际邀请凭据在内存中。旧号码不会重新分配给其他房间。单个目录数据库最多签发 100 万个号码，到达上限后已有房主仍可重登。查号每分钟限制单个 IPv4 或 IPv6 /64 来源 60 次、全服务 600 次。首次分配相应限制为每来源 16 次、全服务 120 次。超限返回忙，现有中转流不经过这些配额。
 
-回退到 0.1.0 时恢复旧代码，继续使用原数据库文件和目录。旧服务可提供房间号和中转，0.2.0 客机仍可尝试同机、局域网和 Radmin 线路。公网信令与线路持久查询需要支持这些功能的服务版本。切换版本时保留数据库及 SQLite 临时文件，避免拿旧数据库覆盖当前号码账本。
+回退到 .30 时恢复旧 `ExecStart` 与旧代码，保留原数据库文件和目录。.30 的房主和客机可继续使用原邀请。回退期间，.31 的新开房与查号请求会收到协议拒绝，原 .31 房主会继续尝试恢复登记。恢复 .31 时复用同一个数据库，保留原有号码归属与撤销记录。切换版本时保留数据库及 SQLite 临时文件，避免拿旧数据库覆盖当前号码账本。
 
 ## 本机传输探针
 
@@ -95,4 +99,4 @@ python3 relay/server.py --bind 0.0.0.0 --port 49443 \
 
 运行 `tests/relay31/Run-RoomCodeProbe.ps1 -OutputDirectory <临时目录>` 验证目录行为。该探针也接受 `-OpenSsl`，使用独立的房主、客机和服务命令行进程，以及临时证书与数据库。结果写入 `room-code-probe.txt`，覆盖查号隔离、活动房间和历史号码的碰撞、限流、房号恢复及撤销。传入 `-LegacyServer <.30 的 server.py 路径>` 可实际启动 .30 进程验回退与再升级。省略此参数时用目录关闭模式模拟协议回退。
 
-线路探针也使用上述目录命令，通过本机 TLS 验证延迟直连报告的房主刻度、上报池满时的最后一个中转配对槽位、无效请求、重复上报、未完成入房、分片应答、日志写入故障和 SQLite 提交失败。存储恢复、重开数据库和重投后，探针核对运维查询的线路及试连说明。在 v0.2.0 源码中，使用 `tests/preview30/Invoke-RelayAcceptance.ps1 -Case RoomCodeRoutes` 配合 0.2.0 清单、合成视频、Python 和 OpenSSL，可在未切入的隔离桌面启动房主、两位客机和一位失败入房探针。测试核对同机与本地 TLS 中转的实际套接字、服务重启后同一成员切换为同机，以及按房主刻度排序的确认线路记录。本机兼容性复验可用 `-Case RoomCodeRouteCompatibility`，通过 `-DirectoryServer` 指定旧版 `server.py`。新旧客户端混合房间可用 `tests/room-chat/Invoke-RoomChatAcceptance.ps1 -Case ChatOldGuest`，通过 `-PriorRelease` 指定 0.1.0 程序目录。
+线路探针也使用上述目录命令，通过本机 TLS 验证延迟直连报告的房主刻度、上报池满时的最后一个中转配对槽位、无效请求、重复上报、未完成入房、分片应答、日志写入故障和 SQLite 提交失败。存储恢复、重开数据库和重投后，探针核对运维查询的线路及试连说明。使用 `tests/preview30/Invoke-RelayAcceptance.ps1 -Case RoomCodeRoutes` 配合候选清单、合成视频、Python 和 OpenSSL，可在未切入的隔离桌面启动房主、两位客机和一位失败入房探针。测试核对同机与本地 TLS 中转的实际套接字、服务重启后同一成员切换为同机，以及按房主刻度排序的三条线路记录。用 `-Case RoomCodeRouteCompatibility -ExpectedVersion 0.1.0` 复跑房间行为，可传入既有客户端清单或用 `-DirectoryServer` 指定既有 `server.py`。
